@@ -1,8 +1,11 @@
 import type { Vfs } from '../../vfs/types'
+import { VfsCheckpointManager } from '../../vfs/checkpoints'
+import type { EgressPolicy } from '../../vfs/policy'
 import type { CommandResult, ShellLike } from './shell-types'
 import { redactSecrets } from './agent-redact'
 import {
   JobManager,
+  PARALLEL_SAFE_TOOLS,
   registryEntries,
   runTool,
   loadCustomTools,
@@ -29,6 +32,7 @@ import {
   type ImageAttachment,
   type ProviderKind,
   type ProviderState,
+  type TokenUsage,
 } from './agent-providers'
 
 /**
@@ -61,9 +65,10 @@ const DEFAULT_MODELS: Record<ProviderKind, string> = {
   openai: 'gpt-4o',
   meta: 'muse-spark-1.3-contributor',
   compat: 'gpt-4o',
+  gemini: 'gemini-2.5-flash',
 }
 
-const KNOWN_PROVIDERS: ProviderKind[] = ['anthropic', 'openai', 'meta', 'compat']
+const KNOWN_PROVIDERS: ProviderKind[] = ['anthropic', 'openai', 'meta', 'compat', 'gemini']
 
 const BASE_SYSTEM_PROMPT = `You are Cell, a general-purpose AI agent who lives in this browser workspace. Think of yourself as a frontier chat assistant (like Grok or ChatGPT) who also has real tools: bash, files, git, node, python, and a live app preview, all running in this tab.
 
@@ -76,6 +81,7 @@ const BASE_SYSTEM_PROMPT = `You are Cell, a general-purpose AI agent who lives i
 
 ## When you do act
 - Inspect before changing, make small verifiable moves, run the checks, and say plainly what you did at the end.
+- Prefer native VFS tools for speed and accuracy: use \`grep\` and \`glob\` instead of shelling out for file search, \`multi_edit\` for atomic multi-hunk/multi-file edits, \`web_fetch\` for reading public web pages, \`checkpoint_save\` before risky refactors, and \`mcp_list\`/\`mcp_call\` for configured remote MCP servers. Batch independent read/search/delegate calls in one turn — they execute in parallel.
 - Your workspace for this thread is named below. Files you create for the user go there by default; other projects under ~ stay reachable by path when a task points at them.
 
 ## Environment facts (they matter only when tools do)
@@ -163,7 +169,7 @@ function readConfig(vfs: Vfs): { config: AgentConfig } | { error: string } {
       thinking?: string
     }
     if (parsed.provider !== undefined && !(KNOWN_PROVIDERS as readonly string[]).includes(parsed.provider)) {
-      return { error: `cell agent: unknown provider '${parsed.provider}' (use meta, anthropic, openai or compat)\n` }
+      return { error: `cell agent: unknown provider '${parsed.provider}' (use meta, anthropic, openai, gemini or compat)\n` }
     }
     const provider = (parsed.provider ?? 'anthropic') as ProviderKind
     let apiKey = parsed.apiKey ?? ''
@@ -250,6 +256,12 @@ export interface RunAgentOpts {
   /** vision input: shown to the model on the first turn, never persisted
    * to the session file (bytes stay out of transcripts) */
   images?: ImageAttachment[]
+  /** Optional VFS checkpoint manager shared with the UI/host */
+  checkpoints?: VfsCheckpointManager
+  /** Optional network egress policy (SSRF/domain allow/deny) for web_fetch & MCP */
+  egressPolicy?: EgressPolicy
+  /** Optional callback receiving per-turn token usage when reported by the provider */
+  onUsage?: (usage: TokenUsage) => void
 }
 
 /**
@@ -440,6 +452,7 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
           }
           return { text: child.stdout.trim().slice(-8000), steps: childSteps }
         }
+  const checkpoints = opts.checkpoints ?? new VfsCheckpointManager(vfs)
   const deps = {
     vfs,
     shell: opts.shell,
@@ -447,6 +460,8 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
     skills: skillBodies,
     skillSources,
     customTools,
+    checkpoints,
+    ...(opts.egressPolicy !== undefined ? { egressPolicy: opts.egressPolicy } : {}),
     ...(opts.jobShell ? { jobs: new JobManager(opts.jobShell, vfs) } : {}),
     ...(delegate ? { delegate, delegateDepth: depth } : { delegateDepth: depth }),
     ...(opts.chatId !== undefined ? { chatId: opts.chatId } : {}),
@@ -504,6 +519,7 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
       persist(step, true)
       return { stdout: `${transcript.join('\n')}\n`, stderr: '', exitCode: 1 }
     }
+    if (model.usage) opts.onUsage?.(model.usage)
 
     if (model.text.trim().length > 0 && model.calls.length === 0) {
       transcript.push(`\n${redactSecrets(model.text.trim())}`)
@@ -536,6 +552,9 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
       } else if (isOpenAIShaped(config.provider)) {
         state.openaiMessages.push({ role: 'user', content: 'Your previous output was truncated. Continue briefly from where you left off.' } as never)
         turns.push({ role: 'user', text: 'Your previous output was truncated. Continue briefly from where you left off.' })
+      } else if (config.provider === 'gemini') {
+        state.geminiContents.push({ role: 'user', parts: [{ text: 'Your previous output was truncated. Continue briefly from where you left off.' }] })
+        turns.push({ role: 'user', text: 'Your previous output was truncated. Continue briefly from where you left off.' })
       } else {
         setMetaPendingUser(state, 'Your previous output was truncated. Continue briefly from where you left off.')
         turns.push({ role: 'user', text: 'Your previous output was truncated. Continue briefly from where you left off.' })
@@ -562,21 +581,62 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
 
     const toolResults: ToolResult[] = []
     const metaOutputs: { type: string; call_id: string; output: string }[] = []
-    for (const call of model.calls) {
+
+    const canRunParallel = (call: ToolCall): boolean => {
+      if (!PARALLEL_SAFE_TOOLS.has(call.name)) return false
+      const approval = approvalFor(entries, call.name)
+      // Interactive per-call approvals serialize so prompts never collide
+      if (approval === 'ask' && config.permission === 'ask' && opts.approve !== undefined) return false
+      return true
+    }
+
+    const recordCompletedCall = (call: ToolCall, result: ToolResult) => {
+      // redact BEFORE truncating: a secret split across the cut must not
+      // survive in either half (P2), and raw results never re-enter context (P0-3)
+      const safeContent = redactSecrets(result.content)
+      transcript.push(clip(safeContent.split('\n').map((line) => `  ${line}`).join('\n'), 12))
+      const safeResult = { ...result, content: safeContent }
+      toolResults.push(safeResult)
+      opts.onToolResult?.(call, safeResult)
+      metaOutputs.push({ type: 'function_call_output', call_id: call.id, output: safeContent })
+    }
+
+    // Execute consecutive parallel-safe tool calls concurrently via Promise.all
+    // while keeping mutating tools (bash, write, edit, multi_edit, etc.) as strict barriers.
+    let ci = 0
+    while (ci < model.calls.length) {
       if (opts.signal?.aborted) {
         transcript.push('agent: stopped by user')
         persist(step, true)
         return { stdout: `${transcript.join('\n')}\n`, stderr: '', exitCode: 0 }
       }
+      if (canRunParallel(model.calls[ci])) {
+        const batch: ToolCall[] = []
+        while (ci < model.calls.length && canRunParallel(model.calls[ci])) {
+          batch.push(model.calls[ci++])
+        }
+        for (const call of batch) {
+          const summary = toolSummary(call)
+          const approval = approvalFor(entries, call.name)
+          if (approval === 'ask') {
+            transcript.push(redactSecrets(`❓ approval: ${call.name} ${summary} — auto-approved (${config.permission === 'full' ? 'full permission' : 'non-interactive run'})`))
+          }
+          transcript.push(redactSecrets(`⏺ ${call.name} ${summary}`))
+          opts.onProgress?.(redactSecrets(`⏺ ${call.name} ${summary}`))
+        }
+        const batchResults = batch.length === 1
+          ? [await runTool(deps, batch[0])]
+          : await Promise.all(batch.map((call) => runTool(deps, call)))
+        for (let bi = 0; bi < batch.length; bi++) {
+          recordCompletedCall(batch[bi], batchResults[bi])
+        }
+        continue
+      }
+
+      const call = model.calls[ci++]
       const summary = toolSummary(call)
-      // per-tool approval: read/ls/load_skill run; everything else prints
-      // a clear prompt line first (non-interactive shells auto-proceed —
-      // the line is the audit trail for what the agent touched)
       const approval = approvalFor(entries, call.name)
       if (approval === 'ask' && config.permission === 'ask' && opts.approve !== undefined) {
-        // interactive gate (Agent panel): the user decides per call.
-        // Bounded: an abandoned prompt (closed panel, walked away)
-        // auto-denies instead of hanging the run forever.
         const allowed = await withApprovalTimeout(opts.approve, call, opts.approveTimeoutMs ?? 300_000)
         transcript.push(redactSecrets(`❓ approval: ${call.name} ${summary} — ${allowed ? 'approved' : 'DENIED by user'}`))
         if (!allowed) {
@@ -591,14 +651,7 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
       transcript.push(redactSecrets(`⏺ ${call.name} ${summary}`))
       opts.onProgress?.(redactSecrets(`⏺ ${call.name} ${summary}`))
       const result = await runTool(deps, call)
-      // redact BEFORE truncating: a secret split across the cut must not
-      // survive in either half (P2), and raw results never re-enter context (P0-3)
-      const safeContent = redactSecrets(result.content)
-      transcript.push(clip(safeContent.split('\n').map((line) => `  ${line}`).join('\n'), 12))
-      const safeResult = { ...result, content: safeContent }
-      toolResults.push(safeResult)
-      opts.onToolResult?.(call, safeResult)
-      metaOutputs.push({ type: 'function_call_output', call_id: call.id, output: safeContent })
+      recordCompletedCall(call, result)
     }
     turns.push({ role: 'tool', text: toolResults.map((result) => result.content).join('\n'), toolResults: toolResults.map((result) => ({ id: result.id, content: result.content, isError: result.isError })) })
 
@@ -616,6 +669,16 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
       for (const result of toolResults) {
         state.openaiMessages.push({ role: 'tool', content: result.content, tool_call_id: result.id } as never)
       }
+    } else if (config.provider === 'gemini') {
+      state.geminiContents.push({
+        role: 'user',
+        parts: toolResults.map((result, idx) => ({
+          functionResponse: {
+            name: model.calls[idx]?.name ?? 'tool',
+            response: { output: result.content, isError: result.isError ?? false },
+          },
+        })),
+      })
     } else {
       setMetaOutputs(state, metaOutputs)
     }
@@ -668,6 +731,7 @@ function contextSize(state: ProviderState, turns: SessionTurn[], provider: Provi
   try {
     if (provider === 'anthropic') return JSON.stringify(state.anthropicMessages).length
     if (provider === 'openai' || provider === 'compat') return JSON.stringify(state.openaiMessages).length
+    if (provider === 'gemini') return JSON.stringify(state.geminiContents).length
     return turns.reduce((sum, turn) => sum + turn.text.length, 0)
   } catch {
     return 0
@@ -691,6 +755,7 @@ async function summarizeTurns(config: AgentConfig, turns: SessionTurn[], _entrie
 function applyCompaction(state: ProviderState, provider: ProviderKind, summary: string): void {
   state.anthropicMessages = [{ role: 'user', content: summary }]
   state.openaiMessages = [{ role: 'user', content: summary }]
+  state.geminiContents = [{ role: 'user', parts: [{ text: summary }] }]
   state.metaResponseId = null
   state.metaPendingUser = null
   state.metaPendingOutputs = null
@@ -701,6 +766,7 @@ function applyCompaction(state: ProviderState, provider: ProviderKind, summary: 
 function pushUserTurn(state: ProviderState, provider: ProviderKind, text: string): void {
   if (provider === 'anthropic') state.anthropicMessages.push({ role: 'user', content: text })
   else if (isOpenAIShaped(provider)) state.openaiMessages.push({ role: 'user', content: text } as never)
+  else if (provider === 'gemini') state.geminiContents.push({ role: 'user', parts: [{ text }] })
   else setMetaPendingUser(state, text)
 }
 
@@ -723,6 +789,11 @@ function recordAssistantMessage(state: ProviderState, provider: ProviderKind, te
         function: { name: call.name, arguments: JSON.stringify(call.input) },
       })),
     } as never)
+  } else if (provider === 'gemini') {
+    const parts: Record<string, unknown>[] = []
+    if (text.trim()) parts.push({ text })
+    for (const call of calls) parts.push({ functionCall: { name: call.name, args: call.input } })
+    if (parts.length > 0) state.geminiContents.push({ role: 'model', parts })
   }
   // meta needs no local message log — chaining rides previous_response_id
 }
@@ -778,6 +849,16 @@ function rebuildState(state: ProviderState, provider: ProviderKind, turns: Sessi
             tool_use_id: result.id,
             content: result.content,
             is_error: result.isError ?? false,
+          })),
+        })
+      } else if (provider === 'gemini') {
+        state.geminiContents.push({
+          role: 'user',
+          parts: turn.toolResults.map((result) => ({
+            functionResponse: {
+              name: 'tool',
+              response: { output: result.content, isError: result.isError ?? false },
+            },
           })),
         })
       } else {

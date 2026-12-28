@@ -2,6 +2,8 @@ import type { Vfs } from '../../vfs/types'
 import { vfsPath } from '../../vfs/types'
 import { isJobLogPath, isProtectedPath, isWriteProtectedPath } from '../../vfs/protected-paths'
 import { ScopeError } from '../../vfs/scope'
+import type { EgressPolicy } from '../../vfs/policy'
+import type { VfsCheckpointManager } from '../../vfs/checkpoints'
 import { redactSecrets } from './agent-redact'
 import { MAX_HISTORY_SCANNED, historySessionCount, lastHistorySkippedBig, searchHistory } from './agent-history'
 import { listMemoryFacts, saveMemoryFact } from './agent-memory'
@@ -9,6 +11,8 @@ import { addReminder } from './agent-reminders'
 import { installSkill } from './agent-skill-install'
 import { allRecipientsAllowed, extractMailBody, loadGmailConfig, mailHeader, type GmailApi } from './agent-gmail'
 import { loadSkills } from './agent-skills'
+import { webFetch } from './agent-web'
+import { callMcpTool, listMcpTools } from './agent-mcp'
 import type { ShellLike } from './shell-types'
 
 /**
@@ -246,9 +250,19 @@ export function bashDenyReason(command: string, cwd = '/home/user'): string | nu
 const BUILTIN_DEFS: { name: string; description: string; approval: ApprovalPolicy }[] = [
   { name: 'bash', description: 'Run a shell command in the workspace (bash-compatible). Returns stdout+stderr and the exit code. Each call runs in a fresh shell: cd and exports do not persist between calls — chain with && instead. Each step times out after 120s (exit 124, overridable with timeoutMs up to 600000); output past 20k chars is head+tail truncated with a receipt.', approval: 'ask' },
   { name: 'read', description: 'Read a file from the filesystem. Text files are paged (offset/limit); pass base64:true for raw bytes of images/wasm/archives.', approval: 'auto' },
-  { name: 'edit', description: 'Replace one exact block of text in a file. The old text must occur exactly once.', approval: 'ask' },
+  { name: 'edit', description: 'Replace exact text in a file. Defaults to requiring a unique match; pass replaceAll:true to replace every occurrence.', approval: 'ask' },
+  { name: 'multi_edit', description: 'Atomically apply multiple text edits across one or more files in a single turn. All edits are validated before any file is modified (all-or-nothing).', approval: 'ask' },
   { name: 'write', description: 'Create or overwrite a text file. Parent directories are created.', approval: 'ask' },
   { name: 'ls', description: 'List a directory.', approval: 'auto' },
+  { name: 'grep', description: 'Fast native VFS regex/literal search across workspace files (no bash spawn needed). Skips node_modules, .git, and binary files by default.', approval: 'auto' },
+  { name: 'glob', description: 'Fast native VFS file finder matching glob patterns like "**/*.ts" or "src/{a,b}/*.js".', approval: 'auto' },
+  { name: 'web_fetch', description: 'Fetch a public HTTP(S) URL inside the V8 isolate, convert HTML to compact readable text/markdown, and enforce SSRF/egress rules.', approval: 'auto' },
+  { name: 'checkpoint_save', description: 'Save an instant binary VFS snapshot checkpoint before risky edits so the workspace can be diffed or rolled back.', approval: 'auto' },
+  { name: 'checkpoint_list', description: 'List saved VFS checkpoints with ids, labels, file counts, and timestamps.', approval: 'auto' },
+  { name: 'checkpoint_diff', description: 'Show added, modified, and removed files between a saved checkpoint and the current workspace.', approval: 'auto' },
+  { name: 'checkpoint_restore', description: 'Atomically restore workspace files to a previously saved VFS checkpoint.', approval: 'ask' },
+  { name: 'mcp_list', description: 'Discover remote MCP servers and their tools configured in ~/.cell/mcp.json (pure-V8 Streamable HTTP JSON-RPC).', approval: 'auto' },
+  { name: 'mcp_call', description: 'Invoke a tool on a configured remote MCP server (~/.cell/mcp.json) over Streamable HTTP JSON-RPC.', approval: 'ask' },
   { name: 'load_skill', description: 'Load the full body of a skill by name (progressive disclosure: the system prompt only carries names + one-liners).', approval: 'auto' },
   { name: 'job_start', description: 'Start a long command in the background (own shell env, 10-min cap). Returns a job id; output streams to ~/.cell/jobs/<id>.log.', approval: 'ask' },
   { name: 'job_poll', description: 'Check a background job: status, exit code, and latest output tail.', approval: 'auto' },
@@ -290,10 +304,32 @@ const PARAM_SCHEMAS: Record<string, Record<string, unknown>> = {
     type: 'object',
     properties: {
       path: { type: 'string', description: 'absolute path, ~ allowed' },
-      oldText: { type: 'string', description: 'exact text to replace (must be unique)' },
+      oldText: { type: 'string', description: 'exact text to replace (must be unique unless replaceAll is true)' },
       newText: { type: 'string', description: 'replacement text' },
+      replaceAll: { type: 'boolean', description: 'replace every occurrence instead of requiring a unique match' },
     },
     required: ['path', 'oldText', 'newText'],
+  },
+  multi_edit: {
+    type: 'object',
+    properties: {
+      path: { type: 'string', description: 'default target file path when an edit entry omits path' },
+      edits: {
+        type: 'array',
+        description: 'ordered list of replacements; validated atomically before writing',
+        items: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'target file path (overrides top-level path)' },
+            oldText: { type: 'string', description: 'exact text to find' },
+            newText: { type: 'string', description: 'replacement text' },
+            replaceAll: { type: 'boolean', description: 'replace all occurrences in this file' },
+          },
+          required: ['oldText', 'newText'],
+        },
+      },
+    },
+    required: ['edits'],
   },
   write: {
     type: 'object',
@@ -307,6 +343,78 @@ const PARAM_SCHEMAS: Record<string, Record<string, unknown>> = {
     type: 'object',
     properties: { path: { type: 'string', description: 'directory to list (default ~)' } },
     required: [],
+  },
+  grep: {
+    type: 'object',
+    properties: {
+      pattern: { type: 'string', description: 'regex (or literal when fixedStrings:true) pattern to search for' },
+      path: { type: 'string', description: 'file or directory root to search (default: current cwd)' },
+      glob: { type: 'string', description: 'optional filename/path glob filter, e.g. "*.ts" or "src/**/*.tsx"' },
+      ignoreCase: { type: 'boolean', description: 'case-insensitive match (default false)' },
+      fixedStrings: { type: 'boolean', description: 'treat pattern as literal text instead of regex' },
+      context: { type: 'number', description: 'surrounding context lines (0-5, default 0)' },
+      maxMatches: { type: 'number', description: 'maximum matching lines to return (default 100, max 500)' },
+      filesOnly: { type: 'boolean', description: 'return only matching file paths with counts' },
+      includeIgnored: { type: 'boolean', description: 'also search node_modules and .git (default false)' },
+    },
+    required: ['pattern'],
+  },
+  glob: {
+    type: 'object',
+    properties: {
+      pattern: { type: 'string', description: 'glob pattern such as "**/*.ts" or "src/{ui,vfs}/*.ts"' },
+      path: { type: 'string', description: 'directory root (default: current cwd)' },
+      limit: { type: 'number', description: 'max paths to return (default 200, max 1000)' },
+      includeIgnored: { type: 'boolean', description: 'include node_modules and .git (default false)' },
+    },
+    required: ['pattern'],
+  },
+  web_fetch: {
+    type: 'object',
+    properties: {
+      url: { type: 'string', description: 'public http(s) URL to fetch' },
+      maxChars: { type: 'number', description: 'max characters to return (default 20000, max 50000)' },
+      raw: { type: 'boolean', description: 'skip HTML-to-markdown conversion and return raw response text' },
+      timeoutMs: { type: 'number', description: 'timeout in ms (default 20000, max 60000)' },
+    },
+    required: ['url'],
+  },
+  checkpoint_save: {
+    type: 'object',
+    properties: {
+      label: { type: 'string', description: 'short description of this checkpoint' },
+      rootDir: { type: 'string', description: 'directory subtree to snapshot (default: current cwd)' },
+    },
+    required: [],
+  },
+  checkpoint_list: {
+    type: 'object',
+    properties: {},
+    required: [],
+  },
+  checkpoint_diff: {
+    type: 'object',
+    properties: { id: { type: 'string', description: 'checkpoint id from checkpoint_save or checkpoint_list' } },
+    required: ['id'],
+  },
+  checkpoint_restore: {
+    type: 'object',
+    properties: { id: { type: 'string', description: 'checkpoint id to restore' } },
+    required: ['id'],
+  },
+  mcp_list: {
+    type: 'object',
+    properties: { server: { type: 'string', description: 'optional server name filter from ~/.cell/mcp.json' } },
+    required: [],
+  },
+  mcp_call: {
+    type: 'object',
+    properties: {
+      server: { type: 'string', description: 'MCP server name from ~/.cell/mcp.json' },
+      tool: { type: 'string', description: 'tool name returned by mcp_list' },
+      arguments: { type: 'object', description: 'JSON object arguments for the MCP tool' },
+    },
+    required: ['server', 'tool'],
   },
   load_skill: {
     type: 'object',
@@ -616,6 +724,103 @@ export interface RunToolDeps {
   /** Gmail API client, wired when the gmail connector is configured;
    * absent = gmail tools report not-configured (setup, don't fake it) */
   gmail?: GmailApi
+  /** Pure-V8 instant binary VFS checkpoint manager (wired by runAgent or host) */
+  checkpoints?: VfsCheckpointManager
+  /** Network egress policy (SSRF/domain allow/deny) enforced by web_fetch and mcp_call */
+  egressPolicy?: EgressPolicy
+}
+
+/**
+ * Concurrency-safe built-in tools that do not mutate VFS or shared shell state.
+ * The agent loop executes consecutive parallel-safe tool calls concurrently via
+ * Promise.all while preserving exact result ordering and approval barriers.
+ */
+export const PARALLEL_SAFE_TOOLS: ReadonlySet<string> = new Set([
+  'read',
+  'ls',
+  'grep',
+  'glob',
+  'load_skill',
+  'history_search',
+  'memory_list',
+  'job_poll',
+  'job_list',
+  'web_fetch',
+  'checkpoint_list',
+  'checkpoint_diff',
+  'mcp_list',
+  'gmail_search',
+  'gmail_read',
+  'delegate',
+])
+
+/** Compile a glob pattern (*, **, ?, {a,b}, [abc]) into a RegExp once. */
+export function compileGlob(pattern: string): RegExp {
+  let re = '^'
+  let i = 0
+  while (i < pattern.length) {
+    const ch = pattern[i]
+    if (ch === '*') {
+      if (pattern[i + 1] === '*') {
+        if (pattern[i + 2] === '/') {
+          re += '(?:.*/)?'
+          i += 3
+        } else {
+          re += '.*'
+          i += 2
+        }
+      } else {
+        re += '[^/]*'
+        i++
+      }
+    } else if (ch === '?') {
+      re += '[^/]'
+      i++
+    } else if (ch === '{') {
+      const close = pattern.indexOf('}', i + 1)
+      if (close !== -1) {
+        const alts = pattern
+          .slice(i + 1, close)
+          .split(',')
+          .map((a) => a.replace(/[.+^$()|[\]\\]/g, '\\$&'))
+        re += `(?:${alts.join('|')})`
+        i = close + 1
+      } else {
+        re += '\\{'
+        i++
+      }
+    } else if (ch === '[') {
+      const close = pattern.indexOf(']', i + 1)
+      if (close !== -1) {
+        re += pattern.slice(i, close + 1)
+        i = close + 1
+      } else {
+        re += '\\['
+        i++
+      }
+    } else if ('.+^$()|\\'.includes(ch)) {
+      re += `\\${ch}`
+      i++
+    } else {
+      re += ch
+      i++
+    }
+  }
+  re += '$'
+  return new RegExp(re)
+}
+
+function isIgnoredSearchPath(relPath: string): boolean {
+  return (
+    relPath.startsWith('node_modules/') ||
+    relPath.includes('/node_modules/') ||
+    relPath.startsWith('.git/') ||
+    relPath.includes('/.git/')
+  )
+}
+
+function escapeRegexLiteral(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 export async function runTool(deps: RunToolDeps, call: ToolCall): Promise<ToolResult> {
@@ -858,12 +1063,236 @@ export async function runTool(deps: RunToolDeps, call: ToolCall): Promise<ToolRe
       if (content === null) return { id: call.id, content: `no such file (or binary): ${path}`, isError: true }
       const oldText = String(call.input.oldText ?? '')
       const newText = String(call.input.newText ?? '')
+      const replaceAll = call.input.replaceAll === true
       if (oldText === '') return { id: call.id, content: 'edit: oldText must not be empty', isError: true }
-      const occurrences = content.split(oldText).length - 1
+      const parts = content.split(oldText)
+      const occurrences = parts.length - 1
       if (occurrences === 0) return { id: call.id, content: 'edit: old text not found', isError: true }
-      if (occurrences > 1) return { id: call.id, content: `edit: old text matches ${occurrences} times — include more context`, isError: true }
-      vfs.write(path, content.replace(oldText, newText))
-      return { id: call.id, content: `edited ${path}` }
+      if (!replaceAll && occurrences > 1) return { id: call.id, content: `edit: old text matches ${occurrences} times — include more context or set replaceAll:true`, isError: true }
+      const updated = replaceAll ? parts.join(newText) : content.replace(oldText, newText)
+      vfs.write(path, updated)
+      return { id: call.id, content: replaceAll ? `edited ${path} (${occurrences} replacements)` : `edited ${path}` }
+    }
+    if (call.name === 'multi_edit') {
+      const rawEdits = Array.isArray(call.input.edits) ? (call.input.edits as Array<Record<string, unknown>>) : []
+      if (rawEdits.length === 0) return { id: call.id, content: 'multi_edit: edits array must not be empty', isError: true }
+      if (rawEdits.length > 100) return { id: call.id, content: 'multi_edit: too many edits in one call (max 100)', isError: true }
+      const defaultPath = typeof call.input.path === 'string' && call.input.path.trim() !== '' ? call.input.path : undefined
+      // Stage all edits against in-memory working copies first (atomic all-or-nothing)
+      const staged = new Map<string, string>()
+      const counts = new Map<string, number>()
+      for (let i = 0; i < rawEdits.length; i++) {
+        const entry = rawEdits[i] ?? {}
+        const rawTarget = typeof entry.path === 'string' && entry.path.trim() !== '' ? entry.path : defaultPath
+        if (!rawTarget) return { id: call.id, content: `multi_edit: edit[${i}] missing path`, isError: true }
+        const path = expand(rawTarget, deps.cwd)
+        if (isWriteDeniedPath(path)) return { id: call.id, content: `refused: agent key/config/registry paths are not writable (${path})`, isError: true }
+        let cur = staged.get(path)
+        if (cur === undefined) {
+          const onDisk = vfs.read(path)
+          if (onDisk === null) return { id: call.id, content: `multi_edit: edit[${i}] no such file (or binary): ${path}`, isError: true }
+          cur = onDisk
+        }
+        const oldText = String(entry.oldText ?? '')
+        const newText = String(entry.newText ?? '')
+        const replaceAll = entry.replaceAll === true
+        if (oldText === '') return { id: call.id, content: `multi_edit: edit[${i}] oldText must not be empty`, isError: true }
+        const parts = cur.split(oldText)
+        const occurrences = parts.length - 1
+        if (occurrences === 0) return { id: call.id, content: `multi_edit: edit[${i}] oldText not found in ${path}`, isError: true }
+        if (!replaceAll && occurrences > 1) {
+          return { id: call.id, content: `multi_edit: edit[${i}] oldText matches ${occurrences} times in ${path} — add context or set replaceAll:true`, isError: true }
+        }
+        staged.set(path, replaceAll ? parts.join(newText) : cur.replace(oldText, newText))
+        counts.set(path, (counts.get(path) ?? 0) + occurrences)
+      }
+      // All edits validated cleanly — commit atomically
+      const summary: string[] = []
+      for (const [path, nextContent] of staged) {
+        vfs.write(path, nextContent)
+        summary.push(`${path} (${counts.get(path) ?? 0} replacement${(counts.get(path) ?? 0) === 1 ? '' : 's'})`)
+      }
+      return { id: call.id, content: `multi_edit applied to ${staged.size} file${staged.size === 1 ? '' : 's'}:\n${summary.join('\n')}` }
+    }
+    if (call.name === 'grep') {
+      const pattern = String(call.input.pattern ?? '')
+      if (pattern === '') return { id: call.id, content: 'grep: pattern must not be empty', isError: true }
+      const target = expand(String(call.input.path ?? deps.cwd), deps.cwd)
+      if (isDeniedPath(target)) return { id: call.id, content: `refused: agent key/config/registry paths are not searchable (${target})`, isError: true }
+      const ignoreCase = call.input.ignoreCase === true
+      const fixedStrings = call.input.fixedStrings === true
+      const filesOnly = call.input.filesOnly === true
+      const includeIgnored = call.input.includeIgnored === true
+      const context = Math.max(0, Math.min(5, Math.floor(Number(call.input.context ?? 0) || 0)))
+      const maxMatches = Math.max(1, Math.min(500, Math.floor(Number(call.input.maxMatches ?? 100) || 100)))
+      let regex: RegExp
+      try {
+        regex = new RegExp(fixedStrings ? escapeRegexLiteral(pattern) : pattern, ignoreCase ? 'i' : '')
+      } catch (err) {
+        return { id: call.id, content: `grep: invalid regex: ${err instanceof Error ? err.message : String(err)}`, isError: true }
+      }
+      const globFilter = typeof call.input.glob === 'string' && call.input.glob.trim() !== '' ? compileGlob(call.input.glob.trim()) : null
+      const candidateFiles: string[] = []
+      if (vfs.isFile(target)) {
+        candidateFiles.push(target)
+      } else {
+        const listed = vfs.listFilesUnder ? vfs.listFilesUnder(target) : vfs.listAllFiles()
+        const prefix = target === '/' ? '/' : `${target}/`
+        for (let i = 0; i < listed.length; i++) {
+          const p = listed[i]
+          if (target !== '/' && p !== target && !p.startsWith(prefix)) continue
+          if (isDeniedPath(p)) continue
+          const rel = target === '/' ? p.slice(1) : p.slice(prefix.length)
+          if (!includeIgnored && isIgnoredSearchPath(rel)) continue
+          if (globFilter !== null) {
+            const base = vfsPath.basename(p)
+            if (!globFilter.test(rel) && !globFilter.test(base)) continue
+          }
+          candidateFiles.push(p)
+        }
+      }
+
+      const out: string[] = []
+      let totalMatches = 0
+      let hitLimit = false
+      for (let f = 0; f < candidateFiles.length; f++) {
+        const filePath = candidateFiles[f]
+        const text = vfs.read(filePath)
+        if (text === null) continue // skip binary files
+        // Fast pre-check before splitting lines
+        if (!regex.test(text)) continue
+        const lines = text.split('\n')
+        let fileMatches = 0
+        for (let li = 0; li < lines.length; li++) {
+          if (!regex.test(lines[li])) continue
+          fileMatches++
+          totalMatches++
+          if (!filesOnly) {
+            const start = Math.max(0, li - context)
+            const end = Math.min(lines.length - 1, li + context)
+            for (let k = start; k <= end; k++) {
+              const sep = k === li ? ':' : '-'
+              out.push(`${filePath}:${k + 1}${sep}${lines[k]}`)
+            }
+            if (context > 0) out.push('--')
+          }
+          if (totalMatches >= maxMatches) {
+            hitLimit = true
+            break
+          }
+        }
+        if (filesOnly && fileMatches > 0) out.push(`${filePath} (${fileMatches})`)
+        if (hitLimit) break
+      }
+      if (out.length === 0) return { id: call.id, content: 'grep: no matches' }
+      if (hitLimit) out.push(`… [stopped at maxMatches=${maxMatches}]`)
+      return { id: call.id, content: truncateWithReceipt(out.join('\n'), AGENT_READ_MAX) }
+    }
+    if (call.name === 'glob') {
+      const pattern = String(call.input.pattern ?? '').trim()
+      if (pattern === '') return { id: call.id, content: 'glob: pattern must not be empty', isError: true }
+      const root = expand(String(call.input.path ?? deps.cwd), deps.cwd)
+      if (isDeniedPath(root)) return { id: call.id, content: `refused: agent key/config/registry paths are not listable (${root})`, isError: true }
+      const includeIgnored = call.input.includeIgnored === true
+      const limit = Math.max(1, Math.min(1000, Math.floor(Number(call.input.limit ?? 200) || 200)))
+      const matcher = compileGlob(pattern)
+      const listed = vfs.listFilesUnder ? vfs.listFilesUnder(root) : vfs.listAllFiles()
+      const prefix = root === '/' ? '/' : `${root}/`
+      const hits: string[] = []
+      let truncated = false
+      for (let i = 0; i < listed.length; i++) {
+        const p = listed[i]
+        if (root !== '/' && p !== root && !p.startsWith(prefix)) continue
+        if (isDeniedPath(p)) continue
+        const rel = root === '/' ? p.slice(1) : p.slice(prefix.length)
+        if (!includeIgnored && isIgnoredSearchPath(rel)) continue
+        if (matcher.test(rel) || (!pattern.includes('/') && matcher.test(vfsPath.basename(p)))) {
+          hits.push(p)
+          if (hits.length >= limit) {
+            truncated = i + 1 < listed.length
+            break
+          }
+        }
+      }
+      if (hits.length === 0) return { id: call.id, content: 'glob: no matches' }
+      if (truncated) hits.push(`… [stopped at limit=${limit}]`)
+      return { id: call.id, content: truncateWithReceipt(hits.join('\n'), AGENT_READ_MAX) }
+    }
+    if (call.name === 'web_fetch') {
+      const url = String(call.input.url ?? '').trim()
+      if (url === '') return { id: call.id, content: 'web_fetch: url is required', isError: true }
+      const fetched = await webFetch(url, {
+        maxChars: call.input.maxChars !== undefined ? Number(call.input.maxChars) : undefined,
+        raw: call.input.raw === true,
+        timeoutMs: call.input.timeoutMs !== undefined ? Number(call.input.timeoutMs) : undefined,
+        egressPolicy: deps.egressPolicy,
+      })
+      return { id: call.id, content: fetched.content, isError: fetched.isError }
+    }
+    if (
+      call.name === 'checkpoint_save' ||
+      call.name === 'checkpoint_list' ||
+      call.name === 'checkpoint_diff' ||
+      call.name === 'checkpoint_restore'
+    ) {
+      if (deps.checkpoints === undefined) {
+        return { id: call.id, content: `${call.name}: checkpoints are not enabled in this run`, isError: true }
+      }
+      if (call.name === 'checkpoint_save') {
+        const label = typeof call.input.label === 'string' && call.input.label.trim() !== '' ? call.input.label.trim() : 'manual checkpoint'
+        const rootDir = call.input.rootDir !== undefined ? expand(String(call.input.rootDir), deps.cwd) : deps.cwd
+        const meta = deps.checkpoints.save(label, rootDir)
+        return { id: call.id, content: `saved checkpoint ${meta.id} (${meta.label}) — ${meta.fileCount} files (${meta.slabBytes} bytes) under ${meta.rootDir}` }
+      }
+      if (call.name === 'checkpoint_list') {
+        const list = deps.checkpoints.list()
+        if (list.length === 0) return { id: call.id, content: '(no checkpoints saved)' }
+        return {
+          id: call.id,
+          content: list.map((c) => `${c.id} — ${c.label} (${c.fileCount} files, ${c.slabBytes}B, ${c.createdAt}) [${c.rootDir}]`).join('\n'),
+        }
+      }
+      const cpId = String(call.input.id ?? '').trim()
+      if (cpId === '') return { id: call.id, content: `${call.name}: id is required`, isError: true }
+      if (call.name === 'checkpoint_diff') {
+        const diff = deps.checkpoints.diff(cpId)
+        if ('error' in diff) return { id: call.id, content: diff.error, isError: true }
+        return { id: call.id, content: truncateWithReceipt(`checkpoint ${diff.id} (${diff.label}):\n${diff.summary}`, AGENT_READ_MAX) }
+      }
+      const restored = deps.checkpoints.restore(cpId)
+      if ('error' in restored) return { id: call.id, content: restored.error, isError: true }
+      return {
+        id: call.id,
+        content: `restored checkpoint ${cpId}: ${restored.restored} restored, ${restored.removed} removed, ${restored.unchanged} unchanged`,
+      }
+    }
+    if (call.name === 'mcp_list') {
+      const server = typeof call.input.server === 'string' && call.input.server.trim() !== '' ? call.input.server.trim() : undefined
+      const listed = await listMcpTools(vfs, server, deps.egressPolicy)
+      if (listed.configError) return { id: call.id, content: listed.configError, isError: true }
+      if (listed.servers.length === 0) {
+        return { id: call.id, content: server ? `mcp_list: server '${server}' not configured in ~/.cell/mcp.json` : 'mcp_list: no MCP servers configured in ~/.cell/mcp.json' }
+      }
+      const lines: string[] = []
+      for (const s of listed.servers) {
+        if (s.error) {
+          lines.push(`[${s.name}] ERROR: ${s.error}`)
+        } else if (s.tools.length === 0) {
+          lines.push(`[${s.name}] (no tools)`)
+        } else {
+          lines.push(`[${s.name}] (${s.tools.length} tools):`)
+          for (const t of s.tools) lines.push(`  - ${t.name}: ${t.description || '(no description)'}`)
+        }
+      }
+      return { id: call.id, content: truncateWithReceipt(lines.join('\n'), AGENT_READ_MAX) }
+    }
+    if (call.name === 'mcp_call') {
+      const server = String(call.input.server ?? '').trim()
+      const tool = String(call.input.tool ?? '').trim()
+      if (!server || !tool) return { id: call.id, content: 'mcp_call: server and tool are required', isError: true }
+      const args = call.input.arguments && typeof call.input.arguments === 'object' ? (call.input.arguments as Record<string, unknown>) : {}
+      const res = await callMcpTool(vfs, server, tool, args, deps.egressPolicy)
+      return { id: call.id, content: truncateWithReceipt(res.content, AGENT_READ_MAX), isError: res.isError }
     }
     if (call.name === 'write') {
       const path = expand(String(call.input.path ?? ''), deps.cwd)

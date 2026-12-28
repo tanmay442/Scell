@@ -37,12 +37,23 @@ function formatDiagnostics(diags: TsRustDiagnostic[]): string {
   return errors > 0 ? `${lines.join('\n')}\n\n${errors} error${errors === 1 ? '' : 's'} while transforming` : ''
 }
 
+/** Content-addressed / revision-keyed transpile caches: avoids invoking
+ * ts-rust WASM on every repeat `node app.ts` or `/api/*` preview call. */
+const tsTransformCache = new WeakMap<Vfs, Map<string, { rev: number; result: TransformResult }>>()
+const esmTranspileCache = new Map<string, { source: string; result: TransformResult }>()
+const MAX_ESM_CACHE = 128
+
 /**
  * TS → CommonJS via ts-rust (the Rust tsc, in WASM). Node-style transpile:
  * diagnostics never block execution — if emit produced output we run it,
  * exactly like ts-node's transpile-only mode.
  */
 export async function transformEntry(vfs: Vfs, entry: string): Promise<TransformResult> {
+  const rev = vfs.revision !== undefined ? vfs.revision() : -1
+  if (rev !== -1) {
+    const hit = tsTransformCache.get(vfs)?.get(entry)
+    if (hit !== undefined && hit.rev === rev) return hit.result
+  }
   const service = langService()
   if (!service) {
     return { ok: false, entry, emitted: {}, hidden: [], errorText: 'node: language service not started' }
@@ -84,15 +95,30 @@ export async function transformEntry(vfs: Vfs, entry: string): Promise<Transform
   }
 
   const hidden = vfs.listAllFiles().filter((p) => TS_EXTS.has(vfsPath.ext(p)))
-  return { ok: true, entry: jsEntry, emitted, hidden }
+  const out: TransformResult = { ok: true, entry: jsEntry, emitted, hidden }
+  if (rev !== -1) {
+    let map = tsTransformCache.get(vfs)
+    if (map === undefined) {
+      map = new Map()
+      tsTransformCache.set(vfs, map)
+    }
+    if (map.size > 64) map.clear()
+    map.set(entry, { rev, result: out })
+  }
+  return out
 }
 
 /**
  * ESM .js → CommonJS for the sandbox (Vercel-style api/*.js functions are
  * ESM: `import … from`; the runtime's module system is CommonJS). Reuses the
- * same ts-rust pipeline with --allowJs --module commonjs.
+ * same ts-rust pipeline with --allowJs --module commonjs, cached by file+source.
  */
 export async function transpileEsmJs(vfs: Vfs, file: string): Promise<TransformResult> {
+  const source = vfs.read(file)
+  if (source !== null) {
+    const hit = esmTranspileCache.get(file)
+    if (hit !== undefined && hit.source === source) return hit.result
+  }
   const service = langService()
   if (!service) {
     return { ok: false, entry: file, emitted: {}, hidden: [], errorText: 'language service not started' }
@@ -131,5 +157,10 @@ export async function transpileEsmJs(vfs: Vfs, file: string): Promise<TransformR
       errorText: formatDiagnostics(result.diagnostics) || `preview: could not transform '${file}'`,
     }
   }
-  return { ok: true, entry: jsPath, emitted, hidden: [] }
+  const out: TransformResult = { ok: true, entry: jsPath, emitted, hidden: [] }
+  if (source !== null) {
+    if (esmTranspileCache.size >= MAX_ESM_CACHE) esmTranspileCache.clear()
+    esmTranspileCache.set(file, { source, result: out })
+  }
+  return out
 }

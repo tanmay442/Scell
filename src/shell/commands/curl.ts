@@ -1,5 +1,6 @@
 import type { Vfs } from '../../vfs/types'
 import { vfsPath } from '../../vfs/types'
+import { checkEgressUrl, type EgressPolicy } from '../../vfs/policy'
 import type { CommandResult } from './npm'
 
 /**
@@ -60,11 +61,15 @@ function parseArgs(args: string[], cwd: string): { options: CurlOptions; url: st
   return { options, url }
 }
 
-export async function curlCommand(vfs: Vfs, args: string[], opts: { cwd: string }): Promise<CommandResult> {
+export async function curlCommand(vfs: Vfs, args: string[], opts: { cwd: string; egressPolicy?: EgressPolicy }): Promise<CommandResult> {
   const parsed = parseArgs(args, opts.cwd)
   if ('error' in parsed) return { stdout: '', stderr: parsed.error, exitCode: 2 }
 
   const { options, url } = parsed
+  if (opts.egressPolicy !== undefined) {
+    const checked = checkEgressUrl(url, opts.egressPolicy)
+    if (!checked.ok) return { stdout: '', stderr: `curl: (7) ${checked.reason}\n`, exitCode: 7 }
+  }
   let response: Response
   try {
     response = await fetch(url, {

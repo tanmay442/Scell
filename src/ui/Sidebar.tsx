@@ -12,31 +12,33 @@ type TreeFile = { name: string; path: string; dir: false }
 type TreeDir = { name: string; path: string; dir: true; children: TreeEntry[] }
 type TreeEntry = TreeFile | TreeDir
 
-function buildTree(paths: string[]): TreeDir {
-  const root: TreeDir = { name: '', path: '/', dir: true, children: [] }
-  const dirIndex = new Map<string, TreeDir>([['/', root]])
-
-  const ensureDir = (path: string): TreeDir => {
-    const existing = dirIndex.get(path)
-    if (existing) return existing
-    const parent = ensureDir(vfsPath.dirname(path))
-    const dir: TreeDir = { name: vfsPath.basename(path), path, dir: true, children: [] }
-    parent.children.push(dir)
-    dirIndex.set(path, dir)
-    return dir
+/** Build ONLY currently visible (root + expanded) directories directly from VFS.
+ * Avoids enumerating and sorting 10,000+ collapsed node_modules/.git files on every mutation. */
+function buildVisibleTree(vfs: ReturnType<typeof platform>['vfs'], expanded: ReadonlySet<string>): TreeDir {
+  const buildDir = (path: string, name: string): TreeDir => {
+    const children: TreeEntry[] = []
+    if (path === '/' || expanded.has(path)) {
+      let names: string[]
+      try {
+        names = vfs.readDir(path)
+      } catch {
+        names = []
+      }
+      const base = path === '/' ? '' : path
+      for (let i = 0; i < names.length; i++) {
+        const childName = names[i]
+        const childPath = `${base}/${childName}`
+        if (vfs.isDir(childPath)) {
+          children.push(buildDir(childPath, childName))
+        } else {
+          children.push({ name: childName, path: childPath, dir: false })
+        }
+      }
+      children.sort((a, b) => (a.dir === b.dir ? a.name.localeCompare(b.name) : a.dir ? -1 : 1))
+    }
+    return { name, path, dir: true, children }
   }
-
-  for (const path of paths) {
-    const parent = ensureDir(vfsPath.dirname(path))
-    parent.children.push({ name: vfsPath.basename(path), path, dir: false })
-  }
-
-  const sortDir = (dir: TreeDir) => {
-    dir.children.sort((a, b) => (a.dir === b.dir ? a.name.localeCompare(b.name) : a.dir ? -1 : 1))
-    for (const child of dir.children) if (child.dir) sortDir(child)
-  }
-  sortDir(root)
-  return root
+  return buildDir('/', '')
 }
 
 type Editing =
@@ -71,7 +73,7 @@ function Explorer() {
     return bus.on('vfs:changed', () => setVfsVersion((v) => v + 1))
   }, [bus])
 
-  const tree = useMemo(() => buildTree(vfs.listAllFiles()), [vfs, vfsVersion])
+  const tree = useMemo(() => buildVisibleTree(vfs, expanded), [vfs, expanded, vfsVersion])
 
   const toggleDir = (path: string) => {
     setExpanded((prev) => {

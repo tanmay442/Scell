@@ -65,6 +65,18 @@ export interface Vfs {
 
   /** Subscribe to mutations. Returns an unsubscribe function. */
   watch(cb: (e: VfsEvent) => void): () => void
+
+  /** Monotonic mutation counter (optional fast-path for caches & sync bridges). */
+  revision?(): number
+  /** Sorted file paths under `prefix` (optional subtree fast-path). */
+  listFilesUnder?(prefix: string): string[]
+  /** Single-pass file traversal with O(1) directory-subtree pruning. */
+  forEachFile?(
+    cb: (path: string, content: string | Uint8Array, cachedBytes?: Uint8Array) => void,
+    skipDir?: (dirPath: string) => boolean,
+  ): void
+  /** Empty directories (no descendant files), with optional subtree pruning. */
+  listEmptyDirs?(skipDir?: (dirPath: string) => boolean): string[]
 }
 
 /**
@@ -78,35 +90,66 @@ export interface VfsPersistence {
   saveChanges?(upserts: VfsFileMap, deletes: string[]): Promise<void>
 }
 
+/** Fast check: is `p` already an exact normalized POSIX path? Uses V8 SIMD C++
+ * includes/endsWith intrinsics instead of JS char-by-char scanning. */
+export function isAlreadyNormalized(p: string): boolean {
+  const len = p.length
+  if (len === 0 || p.charCodeAt(0) !== 47) return false
+  if (len === 1) return true
+  if (p.charCodeAt(len - 1) === 47) return false
+  if (p.includes('//')) return false
+  if (!p.includes('/.')) return true
+  return !p.includes('/./') && !p.includes('/../') && !p.endsWith('/.') && !p.endsWith('/..')
+}
+
 /** Shared path helpers — every module must normalize through these. */
 export const vfsPath = {
   normalize(p: string): string {
-    const abs = p.startsWith('/') ? p : `/${p}`
+    if (isAlreadyNormalized(p)) return p
+    const abs = p.charCodeAt(0) === 47 ? p : `/${p}`
     const parts: string[] = []
-    for (const seg of abs.split('/')) {
-      if (seg === '' || seg === '.') continue
-      if (seg === '..') parts.pop()
-      else parts.push(seg)
+    let start = 1
+    const len = abs.length
+    while (start <= len) {
+      let slash = abs.indexOf('/', start)
+      if (slash === -1) slash = len
+      if (slash > start) {
+        const seg = abs.slice(start, slash)
+        if (seg === '..') {
+          if (parts.length > 0) parts.pop()
+        } else if (seg !== '.') {
+          parts.push(seg)
+        }
+      }
+      start = slash + 1
     }
     return `/${parts.join('/')}`
   },
   join(dir: string, name: string): string {
+    if (dir === '/' && name.length > 0 && name.charCodeAt(0) !== 47 && !name.includes('/') && name !== '.' && name !== '..') {
+      return `/${name}`
+    }
+    if (isAlreadyNormalized(dir) && name.length > 0 && name.charCodeAt(0) !== 47 && !name.includes('/') && name !== '.' && name !== '..') {
+      return `${dir}/${name}`
+    }
     return this.normalize(`${dir}/${name}`)
   },
   dirname(p: string): string {
-    const n = this.normalize(p)
+    const n = isAlreadyNormalized(p) ? p : this.normalize(p)
     if (n === '/') return '/'
     const i = n.lastIndexOf('/')
     return i <= 0 ? '/' : n.slice(0, i)
   },
   basename(p: string): string {
-    const n = this.normalize(p)
+    const n = isAlreadyNormalized(p) ? p : this.normalize(p)
     if (n === '/') return '/'
     return n.slice(n.lastIndexOf('/') + 1)
   },
   ext(p: string): string {
-    const b = this.basename(p)
-    const i = b.lastIndexOf('.')
-    return i <= 0 ? '' : b.slice(i + 1).toLowerCase()
+    const n = isAlreadyNormalized(p) ? p : this.normalize(p)
+    if (n === '/') return ''
+    const slash = n.lastIndexOf('/')
+    const dot = n.lastIndexOf('.')
+    return dot <= slash + 1 ? '' : n.slice(dot + 1).toLowerCase()
   },
 }

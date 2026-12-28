@@ -27,6 +27,7 @@ function ensureEsbuild(): Promise<void> {
 
 const JS_EXTS = ['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts']
 const DATAURL_EXTS = ['.svg', '.png', '.webp', '.jpg', '.jpeg', '.gif', '.avif']
+const sharedDecoder = new TextDecoder('utf-8', { fatal: false })
 
 interface Resolver {
   resolve(fromDir: string, id: string): string | null
@@ -36,15 +37,24 @@ interface Resolver {
 
 function makeResolver(vfs: Vfs): Resolver {
   const packageJsonCache = new Map<string, Record<string, unknown> | null>()
+  const resolveCache = new Map<string, string | null>()
+
+  const readTextFast = (path: string): string | null => {
+    const text = vfs.read(path)
+    if (text !== null) return text
+    const bytes = vfs.readBytes(path)
+    return bytes === null ? null : sharedDecoder.decode(bytes)
+  }
+
   const readJson = (path: string): Record<string, unknown> | null => {
     if (packageJsonCache.has(path)) return packageJsonCache.get(path) ?? null
-    const bytes = vfs.readBytes(path)
-    if (bytes === null) {
+    const text = readTextFast(path)
+    if (text === null) {
       packageJsonCache.set(path, null)
       return null
     }
     try {
-      const parsed = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>
+      const parsed = JSON.parse(text) as Record<string, unknown>
       packageJsonCache.set(path, parsed)
       return parsed
     } catch {
@@ -135,43 +145,49 @@ function makeResolver(vfs: Vfs): Resolver {
     return null
   }
 
+  const resolveUncached = (fromDir: string, id: string): string | null => {
+    if (id.startsWith('./') || id.startsWith('../')) {
+      return tryCandidates(vfsPath.normalize(`${fromDir}/${id}`))
+    }
+    if (id.startsWith('/')) return tryCandidates(vfsPath.normalize(id))
+    // bare: node_modules walk-up. scoped names carry one slash of their
+    // own ('@scope/pkg'); anything after that is an exports subpath
+    const parts = id.split('/')
+    const pkgName = parts[0].startsWith('@') ? `${parts[0]}/${parts[1]}` : parts[0]
+    const subpath = parts.slice(pkgName.split('/').length).join('/')
+    let dir = fromDir
+    for (;;) {
+      const pkgDir = vfsPath.join(dir, `node_modules/${pkgName}`)
+      if (vfs.isDir(pkgDir)) {
+        if (subpath !== '') {
+          const viaExports = exportsSubpath(pkgDir, subpath)
+          if (viaExports !== null) return viaExports
+          // no exports match: legacy subpath file
+          const found = tryCandidates(vfsPath.join(pkgDir, subpath))
+          if (found !== null) return found
+        } else {
+          const found = packageEntry(pkgDir)
+          if (found !== null) return found
+        }
+      }
+      if (dir === '/') break
+      dir = vfsPath.dirname(dir)
+    }
+    return null
+  }
+
   return {
-    readText(path) {
-      const bytes = vfs.readBytes(path)
-      return bytes === null ? null : new TextDecoder().decode(bytes)
-    },
+    readText: readTextFast,
     readBytes(path) {
       return vfs.readBytes(path)
     },
     resolve(fromDir, id) {
-      if (id.startsWith('./') || id.startsWith('../')) {
-        return tryCandidates(vfsPath.normalize(`${fromDir}/${id}`))
-      }
-      if (id.startsWith('/')) return tryCandidates(vfsPath.normalize(id))
-      // bare: node_modules walk-up. scoped names carry one slash of their
-      // own ('@scope/pkg'); anything after that is an exports subpath
-      const parts = id.split('/')
-      const pkgName = parts[0].startsWith('@') ? `${parts[0]}/${parts[1]}` : parts[0]
-      const subpath = parts.slice(pkgName.split('/').length).join('/')
-      let dir = fromDir
-      for (;;) {
-        const pkgDir = vfsPath.join(dir, `node_modules/${pkgName}`)
-        if (vfs.isDir(pkgDir)) {
-          if (subpath !== '') {
-            const viaExports = exportsSubpath(pkgDir, subpath)
-            if (viaExports !== null) return viaExports
-            // no exports match: legacy subpath file
-            const found = tryCandidates(vfsPath.join(pkgDir, subpath))
-            if (found !== null) return found
-          } else {
-            const found = packageEntry(pkgDir)
-            if (found !== null) return found
-          }
-        }
-        if (dir === '/') break
-        dir = vfsPath.dirname(dir)
-      }
-      return null
+      const key = `${fromDir}\0${id}`
+      const hit = resolveCache.get(key)
+      if (hit !== undefined) return hit
+      const result = resolveUncached(fromDir, id)
+      resolveCache.set(key, result)
+      return result
     },
   }
 }
@@ -206,11 +222,12 @@ interface TsPaths {
 /** tsconfig.json `paths` aliases (the vite-style `@/*` convention) */
 function loadTsPaths(vfs: Vfs, projectDir: string): TsPaths {
   const read = (path: string): Record<string, unknown> | null => {
-    const bytes = vfs.readBytes(path)
-    if (bytes === null) return null
+    const raw = vfs.read(path)
+    const bytes = raw === null ? vfs.readBytes(path) : null
+    if (raw === null && bytes === null) return null
     try {
       // strip comments — tsconfigs are JSONC in the wild
-      const text = new TextDecoder().decode(bytes).replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+      const text = (raw ?? sharedDecoder.decode(bytes!)).replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
       return JSON.parse(text) as Record<string, unknown>
     } catch {
       return null
@@ -251,11 +268,35 @@ function tryCandidatesPath(resolver: Resolver, target: string): string | null {
   return resolver.resolve(dir, `./${base}`)
 }
 
+/** Revision-keyed bundle cache + persistent esbuild.context() pool for fast
+ * incremental hot-reload rebuilds (keeps esbuild's WASM AST & module graph warm). */
+const bundleResultCache = new WeakMap<Vfs, Map<string, { rev: number; result: BundleResult }>>()
+
+interface WarmBuildContext {
+  ctx: esbuild.BuildContext
+  /** mutable per-rebuild state read by the long-lived plugin */
+  state: {
+    resolver: Resolver
+    tsPaths: TsPaths
+    cssFiles: string[]
+  }
+}
+
+const buildContextPool = new WeakMap<Vfs, Map<string, WarmBuildContext>>()
+const MAX_WARM_CONTEXTS = 4
+
 export async function bundleEntry(
   vfs: Vfs,
   projectDir: string,
   entry: string,
 ): Promise<BundleResult | { error: string }> {
+  const rev = vfs.revision !== undefined ? vfs.revision() : -1
+  const cacheKey = `${projectDir}\0${entry}`
+  if (rev !== -1) {
+    const hit = bundleResultCache.get(vfs)?.get(cacheKey)
+    if (hit !== undefined && hit.rev === rev) return hit.result
+  }
+
   await ensureEsbuild()
   const resolver = makeResolver(vfs)
   const tsPaths = loadTsPaths(vfs, projectDir)
@@ -270,87 +311,118 @@ export async function bundleEntry(
     return 'js'
   }
 
-  const plugin: esbuild.Plugin = {
-    name: 'cell-vfs',
-    setup(build) {
-      build.onResolve({ filter: /.*/ }, (args) => {
-        const fromDir = args.kind === 'entry-point' ? projectDir : args.resolveDir || projectDir
-        if (/\.css$/.test(args.path)) {
-          const resolved = resolver.resolve(fromDir, args.path)
-          if (resolved !== null) {
-            cssFiles.push(resolved)
-            return { path: 'cell-css', namespace: 'cell-css' }
+  let pool = buildContextPool.get(vfs)
+  if (pool === undefined) {
+    pool = new Map()
+    buildContextPool.set(vfs, pool)
+  }
+  let warm = pool.get(cacheKey)
+
+  if (warm === undefined) {
+    const state = { resolver, tsPaths, cssFiles }
+    const plugin: esbuild.Plugin = {
+      name: 'cell-vfs',
+      setup(build) {
+        build.onResolve({ filter: /.*/ }, (args) => {
+          const cur = state
+          const fromDir = args.kind === 'entry-point' ? projectDir : args.resolveDir || projectDir
+          if (/\.css$/.test(args.path)) {
+            const resolved = cur.resolver.resolve(fromDir, args.path)
+            if (resolved !== null) {
+              cur.cssFiles.push(resolved)
+              return { path: 'cell-css', namespace: 'cell-css' }
+            }
+            return { errors: [{ text: `preview: cannot resolve css '${args.path}'` }] }
           }
-          return { errors: [{ text: `preview: cannot resolve css '${args.path}'` }] }
-        }
-        // tsconfig paths aliases (@/* → src/*)
-        for (const [alias, targets] of Object.entries(tsPaths)) {
-          const star = alias.indexOf('/*')
-          if (star === -1) {
-            if (args.path === alias) {
+          // tsconfig paths aliases (@/* → src/*)
+          for (const [alias, targets] of Object.entries(cur.tsPaths)) {
+            const star = alias.indexOf('/*')
+            if (star === -1) {
+              if (args.path === alias) {
+                for (const target of targets) {
+                  const found = tryCandidatesPath(cur.resolver, target)
+                  if (found !== null) return { path: found, namespace: 'cell-fs' }
+                }
+              }
+              continue
+            }
+            const prefix = alias.slice(0, star)
+            const suffix = alias.slice(star + 1)
+            if (args.path.startsWith(prefix) && args.path.endsWith(suffix)) {
+              const rest = args.path.slice(prefix.length, args.path.length - suffix.length)
               for (const target of targets) {
-                const found = tryCandidatesPath(resolver, target)
+                const substituted = target.includes('*') ? target.replace('*', rest) : `${target}/${rest}`
+                const found = tryCandidatesPath(cur.resolver, substituted)
                 if (found !== null) return { path: found, namespace: 'cell-fs' }
               }
             }
-            continue
           }
-          const prefix = alias.slice(0, star)
-          const suffix = alias.slice(star + 1)
-          if (args.path.startsWith(prefix) && args.path.endsWith(suffix)) {
-            const rest = args.path.slice(prefix.length, args.path.length - suffix.length)
-            for (const target of targets) {
-              const substituted = target.includes('*') ? target.replace('*', rest) : `${target}/${rest}`
-              const found = tryCandidatesPath(resolver, substituted)
-              if (found !== null) return { path: found, namespace: 'cell-fs' }
-            }
+          const resolved = cur.resolver.resolve(fromDir, args.path)
+          if (resolved === null) {
+            const isBare = !args.path.startsWith('.') && !args.path.startsWith('/')
+            const pkgName = isBare ? args.path.split('/').slice(0, args.path.startsWith('@') ? 2 : 1).join('/') : null
+            const looksAlias = /^@[^/]+\/|^~\//.test(args.path) && Object.keys(cur.tsPaths).some((alias) => args.path.startsWith(alias.split('/*')[0]))
+            const missingDeps = !looksAlias && pkgName !== null && !vfs.isDir(`${projectDir}/node_modules/${pkgName}`)
+            const hint = missingDeps
+              ? ` — dependencies are not installed: run npm install in ${projectDir}`
+              : looksAlias
+                ? ` — tsconfig paths alias did not resolve (check the paths mapping)`
+                : ''
+            return { errors: [{ text: `preview: cannot resolve '${args.path}' from ${fromDir}${hint}` }] }
           }
-        }
-        const resolved = resolver.resolve(fromDir, args.path)
-        if (resolved === null) {
-          const isBare = !args.path.startsWith('.') && !args.path.startsWith('/')
-          const pkgName = isBare ? args.path.split('/').slice(0, args.path.startsWith('@') ? 2 : 1).join('/') : null
-          const looksAlias = /^@[^/]+\/|^~\//.test(args.path) && Object.keys(tsPaths).some((alias) => args.path.startsWith(alias.split('/*')[0]))
-          const missingDeps = !looksAlias && pkgName !== null && !vfs.isDir(`${projectDir}/node_modules/${pkgName}`)
-          const hint = missingDeps
-            ? ` — dependencies are not installed: run npm install in ${projectDir}`
-            : looksAlias
-              ? ` — tsconfig paths alias did not resolve (check the paths mapping)`
-              : ''
-          return { errors: [{ text: `preview: cannot resolve '${args.path}' from ${fromDir}${hint}` }] }
-        }
-        return { path: resolved, namespace: 'cell-fs' }
+          return { path: resolved, namespace: 'cell-fs' }
+        })
+        build.onLoad({ filter: /.*/, namespace: 'cell-fs' }, (args) => {
+          const cur = state
+          const loader = loaderFor(args.path)
+          if (loader === 'dataurl') {
+            const bytes = cur.resolver.readBytes(args.path)
+            if (bytes === null) return { errors: [{ text: `preview: unreadable ${args.path}` }] }
+            return { contents: bytes as unknown as Uint8Array, loader }
+          }
+          const text = cur.resolver.readText(args.path)
+          if (text === null) return { errors: [{ text: `preview: unreadable ${args.path}` }] }
+          return { contents: text, loader, resolveDir: vfsPath.dirname(args.path) }
+        })
+        build.onLoad({ filter: /.*/, namespace: 'cell-css' }, () => ({ contents: '', loader: 'js' }))
+      },
+    }
+
+    if (pool.size >= MAX_WARM_CONTEXTS) {
+      const oldestKey = pool.keys().next().value
+      if (oldestKey !== undefined) {
+        const evicted = pool.get(oldestKey)
+        pool.delete(oldestKey)
+        void evicted?.ctx.dispose().catch(() => {})
+      }
+    }
+
+    try {
+      const ctx = await esbuild.context({
+        entryPoints: [entry],
+        bundle: true,
+        format: 'iife',
+        platform: 'browser',
+        jsx: 'automatic',
+        plugins: [plugin],
+        write: false,
+        logLevel: 'silent',
       })
-      build.onLoad({ filter: /.*/, namespace: 'cell-fs' }, (args) => {
-        const ext = `.${vfsPath.ext(args.path)}`
-        const loader = loaderFor(args.path)
-        if (loader === 'dataurl') {
-          const bytes = resolver.readBytes(args.path)
-          if (bytes === null) return { errors: [{ text: `preview: unreadable ${args.path}` }] }
-          return { contents: bytes as unknown as Uint8Array, loader }
-        }
-        const text = resolver.readText(args.path)
-        if (text === null) return { errors: [{ text: `preview: unreadable ${args.path}` }] }
-        // css side-effect imports resolve into the empty cell-css module and
-        // are captured at resolve time — no stripping needed
-        return { contents: text, loader, resolveDir: vfsPath.dirname(args.path) }
-      })
-      build.onLoad({ filter: /.*/, namespace: 'cell-css' }, () => ({ contents: '', loader: 'js' }))
-    },
+      warm = { ctx, state }
+      pool.set(cacheKey, warm)
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err)
+      return { error: text.split('\n').slice(0, 6).join('\n') }
+    }
+  } else {
+    warm.state.resolver = resolver
+    warm.state.tsPaths = tsPaths
+    warm.state.cssFiles = cssFiles
   }
 
   let result: esbuild.BuildResult
   try {
-    result = await esbuild.build({
-      entryPoints: [entry],
-      bundle: true,
-      format: 'iife',
-      platform: 'browser',
-      jsx: 'automatic',
-      plugins: [plugin],
-      write: false,
-      logLevel: 'silent',
-    })
+    result = await warm.ctx.rebuild()
   } catch (err) {
     const text = err instanceof Error ? err.message : String(err)
     return { error: text.split('\n').slice(0, 6).join('\n') }
@@ -368,5 +440,15 @@ export async function bundleEntry(
     .map((path) => expandBareCssImports(resolver, resolver.readText(path) ?? '', vfsPath.dirname(path)))
     .join('\n')
   const tailwind = /@import\s+["']tailwindcss["']?\s*;|@(theme|custom-variant|utility|apply)\b/.test(css)
-  return { js, css, tailwind }
+  const built: BundleResult = { js, css, tailwind }
+  if (rev !== -1) {
+    let map = bundleResultCache.get(vfs)
+    if (map === undefined) {
+      map = new Map()
+      bundleResultCache.set(vfs, map)
+    }
+    if (map.size > 16) map.clear()
+    map.set(cacheKey, { rev, result: built })
+  }
+  return built
 }

@@ -13,11 +13,9 @@ import { vfsPath } from '../src/vfs/types'
  */
 
 function hasNul(bytes: Uint8Array): boolean {
-  const stop = Math.min(bytes.length, 8192)
-  for (let i = 0; i < stop; i++) {
-    if (bytes[i] === 0) return true
-  }
-  return false
+  const view = bytes.byteLength > 8192 ? bytes.subarray(0, 8192) : bytes
+  // Buffer.prototype.indexOf uses native C++ SIMD memchr; TypedArray.indexOf is also fast in V8
+  return view.indexOf(0) !== -1
 }
 
 export function createDiskVfs(root: string): Vfs {
@@ -27,13 +25,22 @@ export function createDiskVfs(root: string): Vfs {
   // parent (/tmp -> /private/tmp on macOS), so containment is judged
   // against the resolved base, not the lexical one
   const baseReal = realpathSync(base)
+  const baseRealPrefix = `${baseReal}${sep}`
 
   function real(path: string): string {
     const normalized = vfsPath.normalize(path)
-    const full = resolve(join(base, normalized === '/' ? '' : normalized))
-    // symlink-aware containment: resolve the deepest existing ancestor
-    // (a `link` inside the root may point outside it) and re-attach the
-    // missing tail before judging
+    const full = normalized === '/' ? base : resolve(base, normalized.slice(1))
+    // Fast path: try realpathSync(full) directly without an extra existsSync() syscall!
+    try {
+      const resolved = realpathSync(full)
+      if (resolved !== baseReal && !resolved.startsWith(baseRealPrefix)) {
+        throw new Error(`EINVAL: path escapes workspace '${path}'`)
+      }
+      return full
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('EINVAL')) throw err
+    }
+    // Missing target: walk up to deepest existing ancestor and validate containment
     let existing = full
     const tail: string[] = []
     while (existing !== base && !existsSync(existing)) {
@@ -47,7 +54,7 @@ export function createDiskVfs(root: string): Vfs {
       throw new Error(`EINVAL: path escapes workspace '${path}'`)
     }
     const final = tail.length > 0 ? join(resolved, ...tail) : resolved
-    if (final !== baseReal && !final.startsWith(`${baseReal}${sep}`)) {
+    if (final !== baseReal && !final.startsWith(baseRealPrefix)) {
       throw new Error(`EINVAL: path escapes workspace '${path}'`)
     }
     return full
@@ -62,21 +69,57 @@ export function createDiskVfs(root: string): Vfs {
     }
   }
 
-  function readRaw(path: string): Uint8Array | null {
-    const kind = nodeAt(path)
-    if (kind === null) return null
-    if (kind === 'dir') throw new Error(`EISDIR: read of directory '${vfsPath.normalize(path)}'`)
-    // fail fast on fifos/sockets/devices: a blocking readFileSync here
-    // would hang the caller (agent step, snapshot hash) forever
+  /** Fast symlink-safe read path: checks lstatSync on ONLY the relative path
+   * segments inside `base` (1-2 syscalls vs realpathSync walking all 6-10 OS
+   * root components from `/`). Any symlink encountered immediately falls back
+   * to full `real(normalized)` containment verification. */
+  function readRaw(path: string): Buffer | null {
+    const normalized = vfsPath.normalize(path)
+    if (normalized === '/') throw new Error(`EISDIR: read of directory '/'`)
+    const full = resolve(base, normalized.slice(1))
+    // Fast relative containment check: `full` is lexically under `base`
+    if (full !== base && !full.startsWith(`${base}${sep}`)) {
+      throw new Error(`EINVAL: path escapes workspace '${path}'`)
+    }
+    let lst
     try {
-      if (!lstatSync(real(path)).isFile()) {
-        throw new Error(`EINVAL: not a regular file '${vfsPath.normalize(path)}'`)
-      }
-    } catch (err) {
-      if ((err as Error).message.startsWith('EINVAL')) throw err
+      lst = lstatSync(full)
+    } catch {
+      // Missing target: still verify no ancestor symlink escapes workspace
+      real(normalized)
       return null
     }
-    return new Uint8Array(readFileSync(real(path)))
+    if (lst.isSymbolicLink()) {
+      // Symlink target: run full realpath containment check before deciding
+      real(normalized)
+      try {
+        if (statSync(full).isDirectory()) throw new Error(`EISDIR: read of directory '${normalized}'`)
+      } catch (err) {
+        if ((err as Error).message.startsWith('EISDIR')) throw err
+        return null
+      }
+      throw new Error(`EINVAL: not a regular file '${normalized}'`)
+    }
+    // Verify intermediate directories inside `base` are NOT symlinks
+    let slash = normalized.indexOf('/', 1)
+    while (slash !== -1) {
+      const ancestor = join(base, normalized.slice(1, slash))
+      try {
+        if (lstatSync(ancestor).isSymbolicLink()) {
+          real(normalized)
+          break
+        }
+      } catch {
+        real(normalized)
+        break
+      }
+      slash = normalized.indexOf('/', slash + 1)
+    }
+    if (lst.isDirectory()) throw new Error(`EISDIR: read of directory '${normalized}'`)
+    if (!lst.isFile()) {
+      throw new Error(`EINVAL: not a regular file '${normalized}'`)
+    }
+    return readFileSync(full)
   }
 
   const noop = () => {}
@@ -109,10 +152,13 @@ export function createDiskVfs(root: string): Vfs {
     read(path) {
       const raw = readRaw(path)
       if (raw === null || hasNul(raw)) return null
-      return Buffer.from(raw).toString('utf8')
+      return raw.toString('utf8')
     },
     readBytes(path) {
-      return readRaw(path)
+      const raw = readRaw(path)
+      if (raw === null) return null
+      // Zero-copy Uint8Array view over Buffer's slab (preserves Uint8Array prototype without memcpy)
+      return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
     },
     mkdir(path) {
       const normalized = vfsPath.normalize(path)
@@ -160,24 +206,70 @@ export function createDiskVfs(root: string): Vfs {
     listAllFiles() {
       const out: string[] = []
       const walk = (dir: string, prefix: string) => {
-        let names: string[]
+        let entries
         try {
-          names = readdirSync(dir).sort()
+          entries = readdirSync(dir, { withFileTypes: true })
         } catch {
           return
         }
-        for (const name of names) {
-          const full = join(dir, name)
-          const vpath = prefix === '/' ? `/${name}` : `${prefix}/${name}`
-          try {
-            if (statSync(full).isDirectory()) walk(full, vpath)
-            else out.push(vpath)
-          } catch {
-            // raced deletion — skip
+        const basePrefix = prefix === '/' ? '' : prefix
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i]
+          const full = join(dir, entry.name)
+          const vpath = `${basePrefix}/${entry.name}`
+          if (entry.isDirectory()) {
+            walk(full, vpath)
+          } else if (entry.isFile()) {
+            out.push(vpath)
+          } else {
+            try {
+              if (statSync(full).isDirectory()) walk(full, vpath)
+              else out.push(vpath)
+            } catch {
+              // raced deletion or broken symlink — skip
+            }
           }
         }
       }
       walk(base, '/')
+      return out.sort()
+    },
+    listFilesUnder(prefix) {
+      const normalized = vfsPath.normalize(prefix)
+      if (normalized === '/') return this.listAllFiles()
+      const startFull = real(normalized)
+      let st
+      try {
+        st = statSync(startFull)
+      } catch {
+        return []
+      }
+      if (!st.isDirectory()) return [normalized]
+      const out: string[] = []
+      const walk = (dir: string, curPrefix: string) => {
+        let entries
+        try {
+          entries = readdirSync(dir, { withFileTypes: true })
+        } catch {
+          return
+        }
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i]
+          const full = join(dir, entry.name)
+          const vpath = `${curPrefix}/${entry.name}`
+          if (entry.isDirectory()) walk(full, vpath)
+          else if (entry.isFile()) out.push(vpath)
+          else {
+            try {
+              if (statSync(full).isDirectory()) walk(full, vpath)
+              else out.push(vpath)
+            } catch {
+              // skip
+            }
+          }
+        }
+      }
+      walk(startFull, normalized)
       return out.sort()
     },
     snapshot() {
@@ -185,7 +277,9 @@ export function createDiskVfs(root: string): Vfs {
       for (const path of this.listAllFiles()) {
         const raw = readRaw(path)
         if (raw === null) continue
-        files[path] = hasNul(raw) ? raw : Buffer.from(raw).toString('utf8')
+        files[path] = hasNul(raw)
+          ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+          : raw.toString('utf8')
       }
       return files
     },

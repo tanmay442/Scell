@@ -4,10 +4,11 @@ import { fetchMetadata, fetchTarballEntries, pickVersion, type RegistryVersion }
 import { satisfies } from 'semver'
 
 /**
- * Dependency installer: BFS over the semver graph, flat hoisting with
- * first-wins at the project root and nested node_modules only on version
- * conflict — the model pnpm made popular, minus the symlink trickery a
- * browser VFS cannot honor. Binaries inside packages are stored as raw bytes.
+ * Dependency installer: streaming concurrent DAG scheduler with true flat
+ * hoisting (first-wins at the project root, nested node_modules ONLY on
+ * version conflict). Direct deps resolve metadata first so they claim root
+ * hoisting slots deterministically; then all tarball downloads and transitive
+ * metadata fetches pipeline concurrently through a shared worker pool.
  *
  * Installs are rooted: a project install lives under the package.json that
  * owns it (found by walking up from the cwd), a `npm i -g` install lives
@@ -15,6 +16,9 @@ import { satisfies } from 'semver'
  */
 
 export const GLOBAL_ROOT = '/home/user/.local/lib/node_modules'
+
+const MAX_CONCURRENCY = 16
+const utf8Lossy = new TextDecoder('utf-8', { fatal: false })
 
 /** The node_modules dir of an install root (GLOBAL_ROOT already is one). */
 function modulesDir(root: string): string {
@@ -29,8 +33,11 @@ export interface InstallReport {
 interface Queued {
   name: string
   range?: string
-  /** where this dependency must be visible from — its dependents' dir */
-  installRoot: string
+  /** parent package dir when nesting is needed on conflict; equals root for top-level */
+  parentRoot: string
+  topLevel: boolean
+  /** optional pre-resolved metadata+version from the direct-dep phase */
+  resolvedVersion?: RegistryVersion
 }
 
 /**
@@ -48,9 +55,24 @@ function expandAlias(name: string, range?: string): { realName: string; realRang
   return { realName: name, realRange: range }
 }
 
-/** keep the tab responsive: breathe between packages and file batches */
-function yieldToUi(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0))
+/** keep browser tabs responsive without adding artificial latency in headless/Node */
+const IS_BROWSER = typeof document !== 'undefined'
+let lastYieldAt = 0
+async function maybeYieldToUi(): Promise<void> {
+  if (!IS_BROWSER) return
+  const now = performance.now()
+  if (now - lastYieldAt < 16) return
+  lastYieldAt = now
+  await new Promise<void>((resolve) => setTimeout(resolve, 0))
+}
+
+function versionSatisfies(installed: string | undefined, range?: string): boolean {
+  if (typeof installed !== 'string') return false
+  try {
+    return satisfies(installed, range ?? '*', { includePrerelease: true })
+  } catch {
+    return false
+  }
 }
 
 export async function installPackages(
@@ -60,55 +82,141 @@ export async function installPackages(
   onProgress?: (line: string) => void,
 ): Promise<InstallReport> {
   const report: InstallReport = { added: [], warnings: [] }
-  const base = root === '/' ? '' : root
-  const rootInstalled = new Map<string, string>() // name -> version at <root>/node_modules
-  const queue: Queued[] = requests.map((r) => ({ ...r, installRoot: root }))
-  const seen = new Set<string>() // `${installRoot}::${name}`
+  const rootModules = modulesDir(root)
+  const topLevelNames = new Set(requests.map((r) => r.name))
 
-  while (queue.length > 0) {
-    const { name, range, installRoot } = queue.shift()!
-    const key = `${installRoot}::${name}`
-    if (seen.has(key)) continue
-    seen.add(key)
+  /** Version claimed/installed at `<root>/node_modules/<name>` (first-wins hoisting). */
+  const rootClaimed = new Map<string, string>()
+  /** Exact target dir already claimed/installing. */
+  const installedDirs = new Set<string>()
+  /** Already checked `(parentRoot, name, realRange)` edges so diamonds don't re-queue. */
+  const seenEdges = new Set<string>()
 
-    const { realName, realRange } = expandAlias(name, range)
-    const manifestPath = `${modulesDir(installRoot)}/${name}/package.json`
-    const existing = readManifest(vfs, manifestPath)
-    if (existing !== null) {
-      try {
-        const installedVersion = (existing as { version?: string }).version
-        // satisfied is done: bare installs keep what's there, ranged ones
-        // keep a version in range (previously any non-latest reinstalled)
-        if (typeof installedVersion === 'string' && satisfies(installedVersion, realRange ?? '*', { includePrerelease: true })) continue
-      } catch {
-        // corrupt manifest or unparseable range — reinstall over it
+  // Pre-seed rootClaimed from already-installed packages in root node_modules
+  if (vfs.isDir(rootModules)) {
+    for (const entry of vfs.readDir(rootModules)) {
+      if (entry.startsWith('@') && vfs.isDir(`${rootModules}/${entry}`)) {
+        for (const scoped of vfs.readDir(`${rootModules}/${entry}`)) {
+          const pkgName = `${entry}/${scoped}`
+          const m = readManifest(vfs, `${rootModules}/${pkgName}/package.json`)
+          if (m && typeof m.version === 'string') rootClaimed.set(pkgName, m.version)
+        }
+      } else {
+        const m = readManifest(vfs, `${rootModules}/${entry}/package.json`)
+        if (m && typeof m.version === 'string') rootClaimed.set(entry, m.version)
       }
     }
+  }
 
-    onProgress?.(`resolving ${name}${range ? `@${range}` : ''}`)
+  /** Check if an already-installed/claimed copy satisfies `realRange`. */
+  const alreadySatisfied = (parentRoot: string, name: string, realRange?: string): boolean => {
+    const rootVer = rootClaimed.get(name)
+    if (rootVer !== undefined && versionSatisfies(rootVer, realRange)) {
+      if (parentRoot === root) return true
+      const nestedManifest = readManifest(vfs, `${modulesDir(parentRoot)}/${name}/package.json`)
+      if (nestedManifest === null) return true
+      return versionSatisfies(nestedManifest.version as string | undefined, realRange)
+    }
+    if (parentRoot !== root) {
+      const nestedManifest = readManifest(vfs, `${modulesDir(parentRoot)}/${name}/package.json`)
+      if (nestedManifest !== null && versionSatisfies(nestedManifest.version as string | undefined, realRange)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  // Phase 1: resolve direct-request metadata concurrently so direct deps claim
+  // root hoisting slots before transitive deps can race for them.
+  const queue: Queued[] = []
+  const directPending = requests.map(async (r) => {
+    const { realName, realRange } = expandAlias(r.name, r.range)
+    const edgeKey = `${root}::${r.name}::${realRange ?? '*'}`
+    if (seenEdges.has(edgeKey)) return
+    seenEdges.add(edgeKey)
+    if (alreadySatisfied(root, r.name, realRange)) return
+    onProgress?.(`resolving ${r.name}${r.range ? `@${r.range}` : ''}`)
     const metadata = await fetchMetadata(realName)
     const version = pickVersion(metadata, realRange)
+    queue.push({ name: r.name, range: r.range, parentRoot: root, topLevel: true, resolvedVersion: version })
+  })
+  await Promise.all(directPending)
+
+  if (queue.length === 0) return report
+
+  // Phase 2: streaming concurrent DAG pool — as soon as ANY package's metadata
+  // resolves, its transitive dependencies are pushed to the live queue and
+  // picked up immediately by idle workers IN PARALLEL with tarball downloads!
+  let active = 0
+  let fatalError: unknown = null
+  const waiters: Array<() => void> = []
+
+  const wakeWaiters = () => {
+    while (waiters.length > 0 && (queue.length > 0 || active === 0 || fatalError !== null)) {
+      waiters.pop()!()
+    }
+  }
+
+  const enqueue = (item: Queued) => {
+    queue.push(item)
+    if (waiters.length > 0) waiters.pop()!()
+  }
+
+  const processItem = async (item: Queued) => {
+    const { name, range, parentRoot, topLevel } = item
+    const { realName, realRange } = expandAlias(name, range)
+
+    let version: RegistryVersion
+    if (item.resolvedVersion !== undefined) {
+      version = item.resolvedVersion
+    } else {
+      const edgeKey = `${parentRoot}::${name}::${realRange ?? '*'}`
+      if (seenEdges.has(edgeKey)) return
+      seenEdges.add(edgeKey)
+      if (alreadySatisfied(parentRoot, name, realRange)) return
+      onProgress?.(`resolving ${name}${range ? `@${range}` : ''}`)
+      const metadata = await fetchMetadata(realName)
+      version = pickVersion(metadata, realRange)
+    }
+
+    // Decide placement synchronously (no await inside this block):
+    let installDir: string
+    let nested: boolean
+    const existingRootVer = rootClaimed.get(name)
+
+    if (existingRootVer === undefined) {
+      rootClaimed.set(name, version.version)
+      installDir = `${rootModules}/${name}`
+      nested = false
+    } else if (versionSatisfies(existingRootVer, realRange)) {
+      return
+    } else if (topLevel) {
+      report.warnings.push(`npm WARN keeping ${name}@${existingRootVer} at root; ${version.version} requested additionally`)
+      return
+    } else {
+      installDir = `${modulesDir(parentRoot)}/${name}`
+      nested = true
+    }
+
+    if (installedDirs.has(installDir)) return
+    installedDirs.add(installDir)
+
     if (version.deprecated) {
       report.warnings.push(`npm WARN deprecated ${name}@${version.version}: ${version.deprecated}`)
     }
     for (const [peer, peerRange] of Object.entries(version.peerDependencies ?? {})) {
-      const peerManifest = readManifest(vfs, `${modulesDir(root)}/${peer}/package.json`)
-      if (peerManifest === null && !requests.some((r) => r.name === peer)) {
+      if (!rootClaimed.has(peer) && !topLevelNames.has(peer)) {
         report.warnings.push(`npm WARN ${name}@${version.version} requires a peer of ${peer}@${peerRange} but none was installed`)
       }
     }
 
-    // pick install dir: project root for top-level requests, otherwise nested
-    // under the dependent package — version conflicts never clobber the root
-    const installDir = `${modulesDir(installRoot)}/${name}`
-    const nested = installRoot !== root
-    if (installRoot === root) {
-      const rootVersion = rootInstalled.get(name)
-      if (rootVersion !== undefined && rootVersion !== version.version) {
-        report.warnings.push(`npm WARN keeping ${name}@${rootVersion} at root; ${version.version} requested additionally`)
-        continue
+    // Enqueue transitive deps BEFORE downloading our tarball so child metadata
+    // fetches overlap with this package's tarball download!
+    const deps = version.dependencies
+    if (deps !== undefined) {
+      for (const [depName, depRange] of Object.entries(deps)) {
+        enqueue({ name: depName, range: depRange, parentRoot: installDir, topLevel: false })
       }
-      rootInstalled.set(name, version.version)
     }
 
     onProgress?.(`fetching ${name}@${version.version}`)
@@ -117,17 +225,35 @@ export async function installPackages(
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i]
       vfs.writeBytes(vfsPath.join(prefix, entry.path), entry.data)
-      if (i % 64 === 63) await yieldToUi()
+      if ((i & 255) === 255) await maybeYieldToUi()
     }
-    await yieldToUi()
+    await maybeYieldToUi()
     report.added.push({ name, version: version.version, nested })
+  }
 
-    for (const [depName, depRange] of Object.entries(version.dependencies ?? {})) {
-      // visible at the package's own root; the resolver walks up from there
-      queue.push({ name: depName, range: depRange, installRoot: installDir })
+  const worker = async () => {
+    for (;;) {
+      if (fatalError !== null) return
+      const next = queue.shift()
+      if (next === undefined) {
+        if (active === 0) return
+        await new Promise<void>((resolve) => waiters.push(resolve))
+        continue
+      }
+      active++
+      try {
+        await processItem(next)
+      } catch (err) {
+        if (fatalError === null) fatalError = err
+      } finally {
+        active--
+        wakeWaiters()
+      }
     }
   }
 
+  await Promise.all(Array.from({ length: MAX_CONCURRENCY }, () => worker()))
+  if (fatalError !== null) throw fatalError
   return report
 }
 
@@ -146,8 +272,7 @@ export function rootDependencies(vfs: Vfs, root = '/'): { name: string; range: s
   const manifest = vfs.read(`${root === '/' ? '' : root}/package.json`)
   if (manifest === null) return []
   try {
-    const parsed = manifest as string
-    const json = JSON.parse(parsed) as { dependencies?: Record<string, string>; devDependencies?: Record<string, string> }
+    const json = JSON.parse(manifest) as { dependencies?: Record<string, string>; devDependencies?: Record<string, string> }
     return [
       ...Object.entries(json.dependencies ?? {}),
       ...Object.entries(json.devDependencies ?? {}),
@@ -158,12 +283,18 @@ export function rootDependencies(vfs: Vfs, root = '/'): { name: string; range: s
 }
 
 export function readManifest(vfs: Vfs, path = '/package.json'): Record<string, unknown> | null {
-  // installed packages are stored as bytes — read() returns null for those,
-  // so manifests always go through the byte reader
+  const text = vfs.read(path)
+  if (text !== null) {
+    try {
+      return JSON.parse(text) as Record<string, unknown>
+    } catch {
+      return null
+    }
+  }
   const bytes = vfs.readBytes(path)
   if (bytes === null) return null
   try {
-    return JSON.parse(new TextDecoder('utf-8', { fatal: false }).decode(bytes)) as Record<string, unknown>
+    return JSON.parse(utf8Lossy.decode(bytes)) as Record<string, unknown>
   } catch {
     return null
   }
@@ -178,7 +309,6 @@ export function collectBins(vfs: Vfs, root = '/'): Map<string, string> {
   const bins = new Map<string, string>()
   const modules = modulesDir(root)
   if (!vfs.isDir(modules)) return bins
-  // scoped packages live under @scope/name — expand each @dir into its children
   const packageDirs: string[] = []
   for (const entry of vfs.readDir(modules)) {
     if (entry.startsWith('@') && vfs.isDir(`${modules}/${entry}`)) {
@@ -191,11 +321,10 @@ export function collectBins(vfs: Vfs, root = '/'): Map<string, string> {
   }
   for (const pkgName of packageDirs) {
     const manifest = readManifest(vfs, `${modules}/${pkgName}/package.json`)
-    if (!manifest || typeof manifest.bin !== 'string' && typeof manifest.bin !== 'object') continue
+    if (!manifest || (typeof manifest.bin !== 'string' && typeof manifest.bin !== 'object')) continue
     const pkgDir = `${modules}/${pkgName}`
     const resolveBin = (rel: string) => `${pkgDir}/${rel.replace(/^\.\//, '')}`
     if (typeof manifest.bin === 'string') {
-      // a string bin is named after the package, unscoped for @scope/name
       bins.set(pkgName.split('/').pop()!, resolveBin(manifest.bin))
     } else {
       for (const [command, rel] of Object.entries(manifest.bin as Record<string, string>)) {
@@ -219,7 +348,6 @@ export function findBins(vfs: Vfs, cwd: string): Map<string, string> {
     if (dir === '/') break
     dir = vfsPath.dirname(dir)
   }
-  // farthest first, cwd last (nearest wins), global before the walk-up chain
   for (const root of [GLOBAL_ROOT, ...roots.slice().reverse()]) {
     for (const [name, path] of collectBins(vfs, root)) bins.set(name, path)
   }

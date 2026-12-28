@@ -16,9 +16,55 @@ import type { CommandResult } from './npm'
 
 const HOME = '/home/user'
 const TIMEOUT_MS = 300_000
+const utf8Lossy = new TextDecoder('utf-8', { fatal: false })
 
-function hideInternal(paths: string[]): string[] {
-  return paths.filter((p) => p.includes('/node_modules/') || p.includes('/.git/'))
+function skipPythonDir(dir: string): boolean {
+  return dir.endsWith('/node_modules') || dir.endsWith('/.git') || dir.includes('/node_modules/') || dir.includes('/.git/')
+}
+
+/** Warm reusable Pyodide worker: booting CPython 3.12 + scientific wheels
+ * takes seconds; keeping a healthy worker warm turns subsequent `python3`
+ * runs from seconds into milliseconds. Timeouts/errors still terminate &
+ * replace the worker immediately (kill-switch semantics preserved). */
+let warmPythonWorker: Worker | null = null
+let warmWorkerBusy = false
+let nextPythonRunId = 1
+
+function acquirePythonWorker(): { worker: Worker; pooled: boolean } {
+  if (warmPythonWorker !== null && !warmWorkerBusy) {
+    warmWorkerBusy = true
+    return { worker: warmPythonWorker, pooled: true }
+  }
+  // ISOLATE-GATE: worker-loader — spawning a nested Worker is how the
+  // browser/node gets pyodide off the main thread. HONEST STATUS: the
+  // in-isolate fallback for Cloudflare Workers (no nested workers) is
+  // NOT implemented — only this marker. A real port must also replace
+  // python-worker.ts's own non-isolate-clean loading (Blob-URL dynamic
+  // import, top-level self.onmessage) and the kill-switch
+  // (worker.terminate on timeout: in-isolate runs need DO-alarm CPU
+  // guards instead, with a defined fate for in-flight FS writes).
+  // See docs/ISOLATE_SEAM.md.
+  const worker = new Worker(new URL('../../python/python-worker.ts', import.meta.url), { type: 'module' })
+  if (warmPythonWorker === null) {
+    warmPythonWorker = worker
+    warmWorkerBusy = true
+    return { worker, pooled: true }
+  }
+  return { worker, pooled: false }
+}
+
+function releasePythonWorker(worker: Worker, pooled: boolean, healthy: boolean): void {
+  if (!healthy || !pooled) {
+    worker.terminate()
+    if (warmPythonWorker === worker) {
+      warmPythonWorker = null
+      warmWorkerBusy = false
+    }
+    return
+  }
+  worker.onmessage = null
+  worker.onerror = null
+  warmWorkerBusy = false
 }
 
 export async function pythonCommand(vfs: Vfs, args: string[], opts: { cwd: string; env?: Map<string, string>; stdin?: string; progress?: (line: string) => void }): Promise<CommandResult> {
@@ -32,8 +78,12 @@ export async function pythonCommand(vfs: Vfs, args: string[], opts: { cwd: strin
   // bytes for the PROGRAM's stdin (P0-7). When the program itself comes
   // from stdin (`python -` / bare `python`), stdin is consumed as source
   // and the program gets EOF; otherwise piped bytes flow to input()/read().
-  const stdinBytesOf = (text: string): Uint8Array =>
-    Uint8Array.from({ length: text.length }, (_, i) => text.charCodeAt(i) & 0xff)
+  const stdinBytesOf = (text: string): Uint8Array => {
+    const len = text.length
+    const out = new Uint8Array(len)
+    for (let i = 0; i < len; i++) out[i] = text.charCodeAt(i) & 0xff
+    return out
+  }
   let programStdin = stdinBytesOf(opts.stdin ?? '')
 
   if (args[0] === '-c') {
@@ -58,16 +108,18 @@ export async function pythonCommand(vfs: Vfs, args: string[], opts: { cwd: strin
   } else {
     const scriptArg = args[0]
     entry = scriptArg.startsWith('/') ? scriptArg : `${opts.cwd}/${scriptArg}`.replace(/\/{2,}/g, '/')
-    const bytes = vfs.readBytes(entry)
-    if (bytes === null) {
-      return { stdout: '', stderr: `python: can't open file '${scriptArg}': [Errno 2] No such file or directory\n`, exitCode: 2 }
+    const text = vfs.read(entry)
+    if (text !== null) {
+      code = text
+    } else {
+      const bytes = vfs.readBytes(entry)
+      if (bytes === null) {
+        return { stdout: '', stderr: `python: can't open file '${scriptArg}': [Errno 2] No such file or directory\n`, exitCode: 2 }
+      }
+      code = utf8Lossy.decode(bytes)
     }
-    code = new TextDecoder('utf-8', { fatal: false }).decode(bytes)
     argv.push(...args.slice(1))
   }
-
-  // workspace snapshot minus the heavy machinery
-  const hide = hideInternal(vfs.listAllFiles())
 
   const env: Record<string, string> = {}
   for (const [key, value] of opts.env ?? new Map<string, string>()) {
@@ -75,23 +127,19 @@ export async function pythonCommand(vfs: Vfs, args: string[], opts: { cwd: strin
   }
   if (env.PYTHONUNBUFFERED === undefined) env.PYTHONUNBUFFERED = '1'
 
-  // ISOLATE-GATE: worker-loader — spawning a nested Worker is how the
-  // browser/node gets pyodide off the main thread. HONEST STATUS: the
-  // in-isolate fallback for Cloudflare Workers (no nested workers) is
-  // NOT implemented — only this marker. A real port must also replace
-  // python-worker.ts's own non-isolate-clean loading (Blob-URL dynamic
-  // import, top-level self.onmessage) and the kill-switch
-  // (worker.terminate on timeout: in-isolate runs need DO-alarm CPU
-  // guards instead, with a defined fate for in-flight FS writes).
-  // See docs/ISOLATE_SEAM.md.
   let worker: Worker
+  let pooled: boolean
   try {
-    worker = new Worker(new URL('../../python/python-worker.ts', import.meta.url), { type: 'module' })
+    const acquired = acquirePythonWorker()
+    worker = acquired.worker
+    pooled = acquired.pooled
   } catch (err) {
     return { stdout: '', stderr: `python: cannot start the runtime: ${err instanceof Error ? err.message : String(err)}\n`, exitCode: 1 }
   }
 
-  const payload = buildRunPayload(vfs, hide)
+  const runId = nextPythonRunId++
+  // O(1) subtree pruning: skip node_modules/.git without building a giant hidePaths list
+  const payload = buildRunPayload(vfs, [], {}, skipPythonDir)
 
   return new Promise<CommandResult>((resolve) => {
     let settled = false
@@ -121,11 +169,11 @@ export async function pythonCommand(vfs: Vfs, args: string[], opts: { cwd: strin
       if (dropped <= 0) return kept
       return `${box.head}\n… [truncated ${dropped} chars]\n${box.tail}`
     }
-    const finish = (result: { exitCode: number; timedOut?: boolean }, trailer?: string) => {
+    const finish = (result: { exitCode: number; timedOut?: boolean }, healthy: boolean, trailer?: string) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      worker.terminate()
+      releasePythonWorker(worker, pooled, healthy)
       let stderr = assembled(cappedStderr)
       if (trailer !== undefined) stderr += trailer
       resolve({
@@ -142,17 +190,19 @@ export async function pythonCommand(vfs: Vfs, args: string[], opts: { cwd: strin
     const timer = setTimeout(() => {
       finish(
         { exitCode: 124, timedOut: true },
+        false,
         `python: run exceeded ${TIMEOUT_MS / 1000}s — terminated (exit 124)\n`,
       )
     }, TIMEOUT_MS)
 
     worker.onmessage = (event: MessageEvent) => {
       const msg = event.data as
-        | { type: 'out'; stream: 'stdout' | 'stderr'; text: string }
-        | { type: 'status'; text: string }
-        | { type: 'vfs-write'; path: string; bytes: Uint8Array }
-        | { type: 'vfs-delete'; path: string }
-        | { type: 'exit'; code: number }
+        | { type: 'out'; id?: number; stream: 'stdout' | 'stderr'; text: string }
+        | { type: 'status'; id?: number; text: string }
+        | { type: 'vfs-write'; id?: number; path: string; bytes: Uint8Array }
+        | { type: 'vfs-delete'; id?: number; path: string }
+        | { type: 'exit'; id?: number; code: number }
+      if (msg.id !== undefined && msg.id !== 0 && msg.id !== runId) return
       switch (msg.type) {
         case 'out':
           append(msg.stream, msg.text)
@@ -165,7 +215,7 @@ export async function pythonCommand(vfs: Vfs, args: string[], opts: { cwd: strin
         case 'vfs-write': {
           if (!msg.path.startsWith('/')) break
           const copy = new Uint8Array(msg.bytes)
-          if (looksLikeText(copy)) vfs.write(msg.path, new TextDecoder().decode(copy))
+          if (looksLikeText(copy)) vfs.write(msg.path, utf8Lossy.decode(copy))
           else vfs.writeBytes(msg.path, copy)
           break
         }
@@ -174,7 +224,7 @@ export async function pythonCommand(vfs: Vfs, args: string[], opts: { cwd: strin
           break
         }
         case 'exit':
-          finish({ exitCode: msg.code })
+          finish({ exitCode: msg.code }, !oomSuspected)
           break
       }
     }
@@ -183,13 +233,13 @@ export async function pythonCommand(vfs: Vfs, args: string[], opts: { cwd: strin
       const text = `${(event as ErrorEvent).message}\n`
       if (OOM_RE.test(text)) oomSuspected = true
       append('stderr', text)
-      finish({ exitCode: 1 })
+      finish({ exitCode: 1 }, false)
     }
 
     // the program's stdin rides alongside the run request (P0-7); just-bash
     // stdin is a latin1 ByteString (one char per byte) — map it back to bytes
     worker.postMessage(
-      { type: 'run', id: 1, payload, code, entry, argv, cwd: opts.cwd, env, stdin: programStdin },
+      { type: 'run', id: runId, payload, code, entry, argv, cwd: opts.cwd, env, stdin: programStdin },
       [payload.buffer.buffer as ArrayBuffer],
     )
   })

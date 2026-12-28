@@ -1,6 +1,7 @@
 import type { Vfs } from '../../vfs/types'
 import { vfsPath } from '../../vfs/types'
 import { runNodeProcess } from '../../node/run'
+import { transpileEsmJs } from '../../node/transform'
 import { TEMPLATES, templateNames } from '../../node/templates'
 import { GLOBAL_ROOT, installPackages, projectRoot, rootDependencies, readManifest, writeManifest, collectBins, findBins } from './install'
 import { fetchMetadata, pickVersion } from './registry'
@@ -90,26 +91,35 @@ export async function npx(vfs: Vfs, args: string[], opts: { cwd: string; progres
   return runNodeEntry(vfs, binPath, binArgs, opts.cwd, name)
 }
 
-/** Run a package bin through the node sandbox (native binaries are caught honestly). */
+/** Run a package bin through the node sandbox (transpiles ESM CLIs automatically via ts-rust; catches native binaries). */
 export async function runNodeEntry(vfs: Vfs, entry: string, argv: string[], cwd: string, displayName?: string): Promise<CommandResult> {
-  // ESM-only CLIs (top-level await / import-export syntax) cannot run in the
-  // CommonJS sandbox — fail fast with the reason instead of a SyntaxError
-  // installed files are byte-stored — read() returns null for them
-  const entryBytes = vfs.readBytes(entry)
-  const entrySource = entryBytes === null ? null : new TextDecoder('utf-8', { fatal: false }).decode(entryBytes.subarray(0, 4096))
-  if (entrySource !== null && looksLikeEsm(entrySource)) {
-    return {
-      stdout: '',
-      stderr: `${displayName ?? vfsPath.basename(entry)}: this CLI is an ES module (top-level await or import/export) and cannot run in Cell's CommonJS isolate yet.\nFor static apps and Vercel-style api/ functions, use: cell preview\n`,
-      exitCode: 1,
-    }
-  }
   // native platform binaries (e.g. opencode's bin/opencode.exe) can never run
   // inside a browser isolate — say so instead of executing garbage
   if (/\.(exe|node|wasm)$/i.test(entry) || !looksLikeJs(vfs, entry)) {
     return {
       stdout: '',
       stderr: `${displayName ?? vfsPath.basename(entry)}: this package ships a native platform binary, which no browser can execute (there is no WASM build).\nFor an agent harness that does run here, see: cell agent --help\n`,
+      exitCode: 1,
+    }
+  }
+  // installed files are byte-stored — read() returns null for them
+  const entryBytes = vfs.readBytes(entry)
+  const entrySource = entryBytes === null ? null : new TextDecoder('utf-8', { fatal: false }).decode(entryBytes.subarray(0, 4096))
+  if (entrySource !== null && looksLikeEsm(entrySource)) {
+    // Automatically transpile ESM CLI entry to CommonJS inside the V8 isolate
+    const transformed = await transpileEsmJs(vfs, entry)
+    if (transformed.ok) {
+      const result = await runNodeProcess(vfs, {
+        entry: transformed.entry,
+        argv,
+        cwd,
+        filesOverride: transformed.emitted,
+      })
+      return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode }
+    }
+    return {
+      stdout: '',
+      stderr: `${displayName ?? vfsPath.basename(entry)}: ESM CLI transpile failed: ${transformed.errorText ?? 'unsupported syntax'}\n`,
       exitCode: 1,
     }
   }

@@ -23,11 +23,16 @@ interface WriteFileOptions {
 const FILE_MODE = 0o644
 const DIR_MODE = 0o755
 
+const sharedEncoder = new TextEncoder()
+const sharedUtf8Decoder = new TextDecoder('utf-8', { fatal: false })
+const sharedLatin1Decoder = new TextDecoder('latin1')
+
 /**
  * Paths that live in the volatile system zone instead of the VFS: temp
  * files and device nodes have no business surviving a reload.
  */
 export const SYS_PREFIXES = ['/tmp', '/dev', '/proc', '/etc', '/var', '/usr', '/bin', '/lib', '/opt', '/srv', '/mnt', '/media', '/run', '/sys', '/root']
+const SYS_TOP_SEGMENTS = new Set(SYS_PREFIXES.map((p) => p.slice(1)))
 
 interface Dirent {
   name: string
@@ -36,27 +41,53 @@ interface Dirent {
   isSymbolicLink: boolean
 }
 
+function isAlreadyNormalized(p: string): boolean {
+  const len = p.length
+  if (len === 0 || p.charCodeAt(0) !== 47) return false
+  if (len === 1) return true
+  if (p.charCodeAt(len - 1) === 47) return false
+  if (p.includes('//')) return false
+  if (!p.includes('/.')) return true
+  return !p.includes('/./') && !p.includes('/../') && !p.endsWith('/.') && !p.endsWith('/..')
+}
+
 function normalize(p: string): string {
-  if (!p.startsWith('/')) p = `/${p}`
+  if (isAlreadyNormalized(p)) return p
+  if (p.charCodeAt(0) !== 47) p = `/${p}`
   const parts: string[] = []
-  for (const seg of p.split('/')) {
-    if (seg === '' || seg === '.') continue
-    if (seg === '..') parts.pop()
-    else parts.push(seg)
+  let start = 1
+  const len = p.length
+  while (start <= len) {
+    let slash = p.indexOf('/', start)
+    if (slash === -1) slash = len
+    if (slash > start) {
+      const seg = p.slice(start, slash)
+      if (seg === '..') {
+        if (parts.length > 0) parts.pop()
+      } else if (seg !== '.') {
+        parts.push(seg)
+      }
+    }
+    start = slash + 1
   }
   return `/${parts.join('/')}`
 }
 
 function decode(content: FileContent): string {
-  return typeof content === 'string' ? content : new TextDecoder().decode(content)
+  return typeof content === 'string' ? content : sharedUtf8Decoder.decode(content)
 }
 
 function toByteString(text: string): string {
   // ByteString is latin1-shaped: one char per byte.
-  const bytes = new TextEncoder().encode(text)
-  let out = ''
-  for (const b of bytes) out += String.fromCharCode(b)
-  return out
+  const bytes = sharedEncoder.encode(text)
+  const len = bytes.byteLength
+  if (len === 0) return ''
+  if (len <= 8192) return String.fromCharCode(...bytes)
+  const chunks: string[] = []
+  for (let i = 0; i < len; i += 8192) {
+    chunks.push(String.fromCharCode(...bytes.subarray(i, Math.min(i + 8192, len))))
+  }
+  return chunks.join('')
 }
 
 type Zone = { zone: 'vfs'; vpath: string } | { zone: 'sys'; spath: string } | { zone: 'devnull' }
@@ -79,7 +110,13 @@ interface SharedSidecar {
 
 const sidecarStores = new WeakMap<Vfs, SharedSidecar>()
 
-const isSysPath = (p: string): boolean => SYS_PREFIXES.some((prefix) => p === prefix || p.startsWith(`${prefix}/`))
+/** O(1) first-segment check against SYS_TOP_SEGMENTS (replaces 15 linear prefix scans). */
+const isSysPath = (p: string): boolean => {
+  if (p.length <= 1) return false
+  const slash = p.indexOf('/', 1)
+  const top = slash === -1 ? p.slice(1) : p.slice(1, slash)
+  return SYS_TOP_SEGMENTS.has(top)
+}
 
 /**
  * One sidecar per raw Vfs, shared by every VfsBackedFs built on it,
@@ -119,22 +156,26 @@ function sidecarFor(metaVfs: Vfs): SharedSidecar {
       }
     },
     prune(path: string) {
+      if (symlinks.size === 0 && modes.size === 0) return
       let changed = false
-      for (const key of [...symlinks.keys()]) if (key === path || key.startsWith(`${path}/`)) { symlinks.delete(key); changed = true }
-      for (const key of [...modes.keys()]) if (key === path || key.startsWith(`${path}/`)) { modes.delete(key); changed = true }
+      const prefix = `${path}/`
+      for (const key of symlinks.keys()) if (key === path || key.startsWith(prefix)) { symlinks.delete(key); changed = true }
+      for (const key of modes.keys()) if (key === path || key.startsWith(prefix)) { modes.delete(key); changed = true }
       if (changed) store.save()
     },
     remap(from: string, to: string) {
+      if (symlinks.size === 0 && modes.size === 0) return
       let changed = false
+      const prefix = `${from}/`
       for (const [key, target] of [...symlinks]) {
-        if (key === from || key.startsWith(`${from}/`)) {
+        if (key === from || key.startsWith(prefix)) {
           symlinks.delete(key)
           symlinks.set(to + key.slice(from.length), target)
           changed = true
         }
       }
       for (const [key, mode] of [...modes]) {
-        if (key === from || key.startsWith(`${from}/`)) {
+        if (key === from || key.startsWith(prefix)) {
           modes.delete(key)
           modes.set(to + key.slice(from.length), mode)
           changed = true
@@ -270,6 +311,15 @@ export class VfsBackedFs implements IFileSystem {
     }
   }
 
+  /** Fast-path probes used by shell.ts to check if VFS can be accessed directly. */
+  hasSymlinks(): boolean {
+    return this.symlinks.size > 0
+  }
+
+  isSysZone(normalizedPath: string): boolean {
+    return normalizedPath === '/dev/null' || isSysPath(normalizedPath)
+  }
+
   private get symlinks(): Map<string, string> {
     return this.sidecar.symlinks
   }
@@ -281,7 +331,7 @@ export class VfsBackedFs implements IFileSystem {
   private locate(rawPath: string): Zone {
     const p = normalize(rawPath)
     if (p === '/dev/null') return { zone: 'devnull' }
-    if (SYS_PREFIXES.some((prefix) => p === prefix || p.startsWith(`${prefix}/`))) {
+    if (isSysPath(p)) {
       return { zone: 'sys', spath: p }
     }
     return { zone: 'vfs', vpath: p }
@@ -290,10 +340,11 @@ export class VfsBackedFs implements IFileSystem {
   private followSymlink(p: string, depth = 0): string {
     void depth
     let cur = normalize(p)
+    if (this.symlinks.size === 0) return cur
     for (let i = 0; i < 10; i++) {
       const target = this.symlinks.get(cur)
       if (target !== undefined) {
-        cur = target.startsWith('/') ? normalize(target) : normalize(`${normalize(cur)}/../${target}`)
+        cur = target.startsWith('/') ? normalize(target) : normalize(`${cur}/../${target}`)
         continue
       }
       // resolve through a parent link: /link/sub/file sees /link -> target
@@ -370,13 +421,22 @@ export class VfsBackedFs implements IFileSystem {
   }
 
   async readFile(path: string, _options?: ReadFileOptions | BufferEncoding): Promise<string> {
+    // Ultra-fast zero-object-allocation path: no symlinks + non-sys path -> straight to VFS!
+    if (this.symlinks.size === 0 && path.charCodeAt(0) === 47 && !isSysPath(path) && path !== '/dev/null') {
+      const text = this.vfs.read(path)
+      if (text !== null) return text
+      const bytes = this.vfs.readBytes(path)
+      if (bytes === null) throw new Error(`ENOENT: no such file '${path}'`)
+      return sharedUtf8Decoder.decode(bytes)
+    }
     const z = this.locate(this.followSymlink(path))
     if (z.zone === 'devnull') return ''
     if (z.zone === 'vfs') {
+      const text = this.vfs.read(z.vpath)
+      if (text !== null) return text
       const bytes = this.vfs.readBytes(z.vpath)
       if (bytes === null) throw new Error(`ENOENT: no such file '${path}'`)
-      // `cat` on a binary prints something; lossy utf8 is the honest terminal behavior
-      return new TextDecoder('utf-8', { fatal: false }).decode(bytes)
+      return sharedUtf8Decoder.decode(bytes)
     }
     const entry = this.sysGet(z.spath)
     if (!entry) throw new Error(`ENOENT: no such file '${path}'`)
@@ -385,7 +445,7 @@ export class VfsBackedFs implements IFileSystem {
   }
 
   async readFileBytes(path: string): Promise<ByteString> {
-    return toByteString(new TextDecoder('latin1').decode(await this.readFileBuffer(path))) as unknown as ByteString
+    return toByteString(sharedLatin1Decoder.decode(await this.readFileBuffer(path))) as unknown as ByteString
   }
 
   async readFileBuffer(path: string): Promise<Uint8Array> {
@@ -399,7 +459,7 @@ export class VfsBackedFs implements IFileSystem {
     const entry = this.sysGet(z.spath)
     if (!entry) throw new Error(`ENOENT: no such file '${path}'`)
     if (entry.type === 'dir') throw new Error(`EISDIR: read of directory '${path}'`)
-    return new TextEncoder().encode(entry.content)
+    return sharedEncoder.encode(entry.content)
   }
 
   async writeFile(path: string, content: FileContent, _options?: WriteFileOptions | BufferEncoding): Promise<void> {
@@ -413,7 +473,7 @@ export class VfsBackedFs implements IFileSystem {
       else this.vfs.writeBytes(z.vpath, content)
     } else {
       this.sysEnsureParents(z.spath)
-      this.sysFiles.set(z.spath, typeof content === 'string' ? content : new TextDecoder('utf-8', { fatal: false }).decode(content))
+      this.sysFiles.set(z.spath, typeof content === 'string' ? content : sharedUtf8Decoder.decode(content))
       this.sysDirs.delete(z.spath)
     }
   }
@@ -424,16 +484,19 @@ export class VfsBackedFs implements IFileSystem {
     // appends to text so read() keeps working on text files.
     const z = this.locate(this.followSymlink(path))
     if (z.zone === 'vfs') {
+      if (typeof content === 'string') {
+        const existingText = this.vfs.read(z.vpath)
+        if (existingText !== null) {
+          this.vfs.write(z.vpath, existingText + content)
+          return
+        }
+      }
       const existing = this.vfs.readBytes(z.vpath)
       if (existing === null) {
         await this.writeFile(path, content, options)
         return
       }
-      if (typeof content === 'string' && this.vfs.isText(z.vpath)) {
-        await this.writeFile(path, new TextDecoder().decode(existing) + content, options)
-        return
-      }
-      const add = typeof content === 'string' ? new TextEncoder().encode(content) : (content as Uint8Array)
+      const add = typeof content === 'string' ? sharedEncoder.encode(content) : (content as Uint8Array)
       const merged = new Uint8Array(existing.length + add.length)
       merged.set(existing, 0)
       merged.set(add, existing.length)
@@ -457,6 +520,19 @@ export class VfsBackedFs implements IFileSystem {
   }
 
   async stat(path: string): Promise<FsStat> {
+    if (this.symlinks.size === 0 && path.charCodeAt(0) === 47 && !isSysPath(path) && path !== '/dev/null') {
+      const s = this.vfs.stat(path)
+      if (!s) throw new Error(`ENOENT: no such file or directory '${path}'`)
+      const isFile = s.type === 'file'
+      return {
+        isFile,
+        isDirectory: !isFile,
+        isSymbolicLink: false,
+        mode: this.modes.size === 0 ? (isFile ? FILE_MODE : DIR_MODE) : (this.modes.get(normalize(path)) ?? (isFile ? FILE_MODE : DIR_MODE)),
+        size: s.size,
+        mtime: this.mtimes.size === 0 ? new Date(s.mtime) : (this.mtimes.get(normalize(path)) ?? new Date(s.mtime)),
+      }
+    }
     const z = this.locate(this.followSymlink(path))
     if (z.zone === 'devnull') {
       return { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o666, size: 0, mtime: new Date() }
@@ -464,13 +540,14 @@ export class VfsBackedFs implements IFileSystem {
     if (z.zone === 'vfs') {
       const s = this.vfs.stat(z.vpath)
       if (!s) throw new Error(`ENOENT: no such file or directory '${path}'`)
+      const np = this.modes.size > 0 || this.mtimes.size > 0 ? normalize(path) : ''
       return {
         isFile: s.type === 'file',
         isDirectory: s.type === 'dir',
         isSymbolicLink: false,
-        mode: this.modes.get(normalize(path)) ?? (s.type === 'file' ? FILE_MODE : DIR_MODE),
+        mode: this.modes.size === 0 ? (s.type === 'file' ? FILE_MODE : DIR_MODE) : (this.modes.get(np) ?? (s.type === 'file' ? FILE_MODE : DIR_MODE)),
         size: s.size,
-        mtime: this.mtimes.get(normalize(path)) ?? new Date(s.mtime),
+        mtime: this.mtimes.size === 0 ? new Date(s.mtime) : (this.mtimes.get(np) ?? new Date(s.mtime)),
       }
     }
     const entry = this.sysGet(z.spath)
@@ -479,9 +556,9 @@ export class VfsBackedFs implements IFileSystem {
       isFile: entry.type === 'file',
       isDirectory: entry.type === 'dir',
       isSymbolicLink: false,
-      mode: this.modes.get(z.spath) ?? (entry.type === 'file' ? FILE_MODE : DIR_MODE),
+      mode: this.modes.size === 0 ? (entry.type === 'file' ? FILE_MODE : DIR_MODE) : (this.modes.get(z.spath) ?? (entry.type === 'file' ? FILE_MODE : DIR_MODE)),
       size: entry.type === 'file' ? entry.content.length : 0,
-      mtime: this.mtimes.get(z.spath) ?? new Date(),
+      mtime: this.mtimes.size === 0 ? new Date() : (this.mtimes.get(z.spath) ?? new Date()),
     }
   }
 
@@ -530,12 +607,20 @@ export class VfsBackedFs implements IFileSystem {
     if (z.zone === 'vfs') {
       if (!this.vfs.isDir(z.vpath)) throw new Error(`ENOTDIR: not a directory '${path}'`)
       const names = this.vfs.readDir(z.vpath)
-      const entries: Dirent[] = names.map((name) => ({
-        name,
-        isFile: this.vfs.isFile(`${z.vpath === '/' ? '' : z.vpath}/${name}`),
-        isDirectory: this.vfs.isDir(`${z.vpath === '/' ? '' : z.vpath}/${name}`),
-        isSymbolicLink: this.symlinks.has(`${z.vpath === '/' ? '' : z.vpath}/${name}`),
-      }))
+      const base = z.vpath === '/' ? '' : z.vpath
+      const hasLinks = this.symlinks.size > 0
+      const entries: Dirent[] = new Array(names.length)
+      for (let i = 0; i < names.length; i++) {
+        const name = names[i]
+        const child = `${base}/${name}`
+        const st = this.vfs.stat(child)
+        entries[i] = {
+          name,
+          isFile: st?.type === 'file',
+          isDirectory: st?.type === 'dir',
+          isSymbolicLink: hasLinks && this.symlinks.has(child),
+        }
+      }
       // the root lists BOTH zones: the workspace and the system dirs
       if (z.vpath === '/') {
         const seen = new Set(entries.map((entry) => entry.name))

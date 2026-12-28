@@ -181,8 +181,22 @@ function inSkip(path: string): boolean {
 
 /** byte-exact compare — length alone silently drops same-length edits */
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false
-  for (let i = 0; i < a.length; i++) {
+  const len = a.byteLength
+  if (len !== b.byteLength) return false
+  if (a === b) return true
+  if (len === 0) return true
+  if (a[0] !== b[0] || a[len - 1] !== b[len - 1]) return false
+  let i = 0
+  if (len >= 32 && (a.byteOffset & 3) === 0 && (b.byteOffset & 3) === 0) {
+    const words = len >>> 2
+    const wa = new Uint32Array(a.buffer, a.byteOffset, words)
+    const wb = new Uint32Array(b.buffer, b.byteOffset, words)
+    for (let w = 0; w < words; w++) {
+      if (wa[w] !== wb[w]) return false
+    }
+    i = words << 2
+  }
+  for (; i < len; i++) {
     if (a[i] !== b[i]) return false
   }
   return true
@@ -202,42 +216,58 @@ function describeError(err: unknown): { text: string; exitCode: number } {
   return { text: lines.join('\n'), exitCode: 1 }
 }
 
+const prevWrittenFiles = new WeakMap<object, Set<string>>()
+
 export async function runPython(pyodide: any, options: PythonRunOptions): Promise<PythonRunResult> {
   const { FS } = pyodide
   const { payload, cwd, env } = options
 
-  // ---- filesystem in: the caller's snapshot ----
-  for (const [path, offset, length, kind] of payload.index) {
-    if (kind === 'dir') {
-      // empty dirs are invisible to listAllFiles — materialize them
-      // explicitly or open() into them fails even though the VFS has them
-      try {
-        FS.mkdirTree(path)
-      } catch {
-        // exists
+  // When reusing a warm Pyodide instance across runs, remove any files from
+  // the previous run that are absent from the new payload so deleted VFS
+  // files do not resurrect as phantom writes.
+  const prevFiles = prevWrittenFiles.get(pyodide)
+  const nextFiles = new Set<string>()
+  for (let i = 0; i < payload.index.length; i++) {
+    const entry = payload.index[i]
+    if (entry[3] !== 'dir') nextFiles.add(entry[0])
+  }
+  if (prevFiles !== undefined) {
+    for (const oldPath of prevFiles) {
+      if (!nextFiles.has(oldPath)) {
+        try {
+          FS.unlink(oldPath)
+        } catch {
+          // already removed
+        }
       }
-      continue
     }
-    const dir = path.slice(0, path.lastIndexOf('/')) || '/'
+  }
+
+  // ---- filesystem in: the caller's snapshot ----
+  const createdDirs = new Set<string>(['/'])
+  const ensurePyDir = (dir: string) => {
+    if (createdDirs.has(dir)) return
     try {
       FS.mkdirTree(dir)
     } catch {
       // exists
     }
+    createdDirs.add(dir)
+  }
+  for (let i = 0; i < payload.index.length; i++) {
+    const [path, offset, length, kind] = payload.index[i]
+    if (kind === 'dir') {
+      ensurePyDir(path)
+      continue
+    }
+    const dir = path.slice(0, path.lastIndexOf('/')) || '/'
+    ensurePyDir(dir)
     FS.writeFile(path, payload.buffer.subarray(offset, offset + length))
   }
-  try {
-    FS.mkdirTree(cwd)
-  } catch {
-    // exists
-  }
+  ensurePyDir(cwd)
   // the artifacts convention: python visuals land in ~/artifacts (see UI
   // download affordances) — pre-create it so savefig never needs mkdir
-  try {
-    FS.mkdirTree('/home/user/artifacts')
-  } catch {
-    // exists
-  }
+  ensurePyDir('/home/user/artifacts')
   FS.chdir(cwd)
 
   // ---- environment: MPLBACKEND for headless plots, then the session's ----
@@ -435,6 +465,7 @@ export async function runPython(pyodide: any, options: PythonRunOptions): Promis
     }
   }
   walk('/')
+  prevWrittenFiles.set(pyodide, seen)
   const deleted = [...input.keys()].filter((path) => !seen.has(path) && !shadowed(path))
   return { exitCode, written, deleted }
 }

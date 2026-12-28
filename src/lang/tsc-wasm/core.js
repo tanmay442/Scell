@@ -119,11 +119,30 @@ function prepareRun(module, options) {
         }
     }
     let memory;
+    let cachedBuf;
+    let cachedU8;
+    let cachedDv;
     let staged;
     let stderrText = "";
     const stderrDecoder = new TextDecoder();
-    const u8 = () => new Uint8Array(memory.buffer);
-    const dv = () => new DataView(memory.buffer);
+    const u8 = () => {
+        const buf = memory.buffer;
+        if (buf !== cachedBuf) {
+            cachedBuf = buf;
+            cachedU8 = new Uint8Array(buf);
+            cachedDv = new DataView(buf);
+        }
+        return cachedU8;
+    };
+    const dv = () => {
+        const buf = memory.buffer;
+        if (buf !== cachedBuf) {
+            cachedBuf = buf;
+            cachedU8 = new Uint8Array(buf);
+            cachedDv = new DataView(buf);
+        }
+        return cachedDv;
+    };
 
     // An undefined value unsets the variable, as in child_process.
     const envBytes = Object.entries(env)
@@ -209,7 +228,8 @@ function prepareRun(module, options) {
         if (name === "wasi_snapshot_preview1") imports[name][field] = wasi[field] ?? (() => ENOSYS);
     }
     imports.ts_host.fs = (op, ptr, len) => {
-        const result = fsCall(fs, op, u8().slice(ptr, ptr + len));
+        // Zero-copy view into WASM linear memory (TextDecoder reads non-SAB views directly).
+        const result = fsCall(fs, op, u8().subarray(ptr, ptr + len));
         if (result === undefined) return -1;
         if (result.error !== undefined) {
             staged = encoder.encode(result.error);
@@ -311,38 +331,80 @@ export async function runTscAsync(module, options) {
 }
 
 /**
- * An in-memory file system for `runTsc`. `files` maps absolute paths to
- * their text. Writes (emitted files) go into the same map, so read them
- * from `files` after the run.
+ * O(1)-indexed in-memory file system for `runTsc`:
+ * - Maintains `dirChildren: Map<dir, Map<name, 'file' | 'directory'>>` so
+ *   `isDir`, `stat` (on misses), `realpath`, and `readDirectory` are O(1)/O(k)
+ *   instead of O(N) linear scans across every workspace file.
+ * - Caches UTF-8 encoded `Uint8Array` bytes per path so `stat()` never
+ *   re-encodes entire files just to compute `.length` and `readFile()` returns
+ *   cached bytes directly without re-encoding.
  */
 export function memoryFileSystem(files = new Map()) {
     const map = files instanceof Map ? files : new Map(Object.entries(files));
-    const dirPrefix = path => (path.endsWith("/") ? path : `${path}/`);
-    const isDir = path => {
-        if (path === "/") return true;
-        const prefix = dirPrefix(path);
-        for (const key of map.keys()) if (key.startsWith(prefix)) return true;
-        return false;
+    const encoded = new Map();
+    const dirChildren = new Map([["/", new Map()]]);
+
+    const normDir = path => (path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path);
+
+    const indexPath = filePath => {
+        const slash = filePath.lastIndexOf("/");
+        let cur = slash <= 0 ? "/" : filePath.slice(0, slash);
+        let childName = filePath.slice(slash + 1);
+        let childKind = "file";
+        for (;;) {
+            let children = dirChildren.get(cur);
+            if (children === undefined) {
+                children = new Map();
+                dirChildren.set(cur, children);
+                children.set(childName, childKind);
+                if (cur === "/") break;
+                const pSlash = cur.lastIndexOf("/");
+                childName = cur.slice(pSlash + 1);
+                childKind = "directory";
+                cur = pSlash <= 0 ? "/" : cur.slice(0, pSlash);
+            } else {
+                children.set(childName, childKind);
+                break;
+            }
+        }
     };
+
+    const unindexPath = filePath => {
+        const slash = filePath.lastIndexOf("/");
+        const parent = slash <= 0 ? "/" : filePath.slice(0, slash);
+        const name = filePath.slice(slash + 1);
+        dirChildren.get(parent)?.delete(name);
+    };
+
+    for (const key of map.keys()) indexPath(key);
+
+    const isDir = path => dirChildren.has(normDir(path));
+
+    const getBytes = path => {
+        let bytes = encoded.get(path);
+        if (bytes === undefined) {
+            const text = map.get(path);
+            if (text === undefined) return undefined;
+            bytes = encoder.encode(text);
+            encoded.set(path, bytes);
+        }
+        return bytes;
+    };
+
     return {
         files: map,
-        readFile: path => map.get(path),
+        readFile: path => getBytes(path),
         stat(path) {
-            const text = map.get(path);
-            if (text !== undefined) return { isDirectory: false, size: encoder.encode(text).length, mtimeMs: 0 };
+            const bytes = getBytes(path);
+            if (bytes !== undefined) return { isDirectory: false, size: bytes.byteLength, mtimeMs: 0 };
             return isDir(path) ? { isDirectory: true, size: 0, mtimeMs: 0 } : undefined;
         },
         readDirectory(path) {
-            const prefix = dirPrefix(path);
-            const entries = new Map();
-            for (const key of map.keys()) {
-                if (!key.startsWith(prefix)) continue;
-                const rest = key.slice(prefix.length);
-                const slash = rest.indexOf("/");
-                const name = slash < 0 ? rest : rest.slice(0, slash);
-                if (!entries.has(name)) entries.set(name, slash < 0 ? "file" : "directory");
-            }
-            return entries.size || isDir(path) ? [...entries].map(([name, kind]) => ({ name, kind })) : undefined;
+            const entries = dirChildren.get(normDir(path));
+            if (entries === undefined) return undefined;
+            const out = [];
+            for (const [name, kind] of entries) out.push({ name, kind });
+            return out;
         },
         realpath: path => (map.has(path) || isDir(path) ? path : undefined),
         writeFile(path, data, append) {
@@ -352,11 +414,31 @@ export function memoryFileSystem(files = new Map()) {
                 if (map.has(parent)) return `mkdir ${parent}: not a directory`;
             }
             const text = fileDecoder.decode(data);
-            map.set(path, append ? (map.get(path) ?? "") + text : text);
+            const next = append ? (map.get(path) ?? "") + text : text;
+            const isNew = !map.has(path);
+            map.set(path, next);
+            encoded.delete(path);
+            if (isNew) indexPath(path);
         },
         remove(path) {
-            const prefix = dirPrefix(path);
-            for (const key of [...map.keys()]) if (key === path || key.startsWith(prefix)) map.delete(key);
+            const clean = normDir(path);
+            if (map.delete(clean)) {
+                encoded.delete(clean);
+                unindexPath(clean);
+                return;
+            }
+            if (!dirChildren.has(clean)) return;
+            const prefix = `${clean}/`;
+            for (const key of [...map.keys()]) {
+                if (key.startsWith(prefix)) {
+                    map.delete(key);
+                    encoded.delete(key);
+                }
+            }
+            for (const dir of [...dirChildren.keys()]) {
+                if (dir === clean || dir.startsWith(prefix)) dirChildren.delete(dir);
+            }
+            unindexPath(clean);
         },
     };
 }

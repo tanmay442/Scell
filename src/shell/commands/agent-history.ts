@@ -12,28 +12,137 @@ export function historySessionCount(vfs: Vfs): number {
   return listSessions(vfs).length
 }
 
-/** Memoized searches: same query + same session set (by mtime/size)
- * skips re-scoring. Capped — history grows, the cache must not. */
-const historyCache = new Map<string, HistoryHit[]>()
-const HISTORY_CACHE_MAX = 50
+/**
+ * Per-VFS incremental parsed-document cache:
+ * - Reads, parses JSON, joins turns, and lowercases each session at most ONCE
+ *   per `(size, mtime)` — distinct queries never re-read or re-JSON.parse
+ *   unchanged sessions
+ * - Tracks `vfs.revision()` to skip directory listing and 200 `stat()` calls
+ *   when nothing in the VFS has mutated since the last search
+ * - Searches cached `lower` strings directly using V8's SIMD `indexOf`
+ */
+interface IndexedSession {
+  size: number
+  mtime: number
+  skippedBig: boolean
+  corrupt: boolean
+  id: string
+  title: string | null
+  startedAt: string | null
+  haystack: string
+  lower: string
+}
+
+interface VfsHistoryCache {
+  docs: Map<string, IndexedSession>
+  lastRev: number
+  activeDocs: IndexedSession[]
+  activeSkippedBig: number
+}
+
+const historyCacheByVfs = new WeakMap<Vfs, VfsHistoryCache>()
+
+function getCache(vfs: Vfs): VfsHistoryCache {
+  let cache = historyCacheByVfs.get(vfs)
+  if (cache === undefined) {
+    cache = { docs: new Map(), lastRev: -1, activeDocs: [], activeSkippedBig: 0 }
+    historyCacheByVfs.set(vfs, cache)
+  }
+  return cache
+}
+
+function syncCache(vfs: Vfs, cache: VfsHistoryCache): void {
+  const rev = vfs.revision !== undefined ? vfs.revision() : -1
+  if (rev !== -1 && rev === cache.lastRev) return
+
+  const files = listSessions(vfs).slice(0, MAX_HISTORY_SCANNED)
+  const activeDocs: IndexedSession[] = []
+  let skippedBig = 0
+
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i]
+    const st = vfs.stat(`/home/user/.cell/sessions/${file}`)
+    if (st === null) continue
+    let doc = cache.docs.get(file)
+    if (doc === undefined || doc.size !== st.size || doc.mtime !== st.mtime) {
+      const id = file.replace(/\.json$/, '')
+      if (st.size > MAX_HISTORY_FILE_BYTES) {
+        doc = {
+          size: st.size,
+          mtime: st.mtime,
+          skippedBig: true,
+          corrupt: false,
+          id,
+          title: null,
+          startedAt: null,
+          haystack: '',
+          lower: '',
+        }
+      } else {
+        let loaded: ReturnType<typeof loadSession> | null = null
+        try {
+          loaded = loadSession(vfs, id)
+        } catch {
+          loaded = null
+        }
+        if (loaded === null || 'error' in loaded) {
+          doc = {
+            size: st.size,
+            mtime: st.mtime,
+            skippedBig: false,
+            corrupt: true,
+            id,
+            title: null,
+            startedAt: null,
+            haystack: '',
+            lower: '',
+          }
+        } else {
+          const session = loaded.session
+          const texts: string[] = [session.prompt, session.title ?? '']
+          for (const turn of session.turns ?? []) {
+            if (typeof turn.text === 'string') texts.push(turn.text)
+            for (const result of turn.toolResults ?? []) {
+              if (typeof result.content === 'string') texts.push(result.content)
+            }
+          }
+          const haystack = texts.join('\n')
+          doc = {
+            size: st.size,
+            mtime: st.mtime,
+            skippedBig: false,
+            corrupt: false,
+            id,
+            title: session.title ?? null,
+            startedAt: session.startedAt ?? null,
+            haystack,
+            lower: haystack.toLowerCase(),
+          }
+        }
+      }
+      cache.docs.set(file, doc)
+    }
+    if (doc.skippedBig) skippedBig++
+    else if (!doc.corrupt) activeDocs.push(doc)
+  }
+
+  // Keep per-VFS cache bounded when older sessions rotate out
+  if (cache.docs.size > MAX_HISTORY_SCANNED + 32) {
+    const activeSet = new Set(files)
+    for (const key of cache.docs.keys()) {
+      if (!activeSet.has(key)) cache.docs.delete(key)
+    }
+  }
+
+  cache.lastRev = rev
+  cache.activeDocs = activeDocs
+  cache.activeSkippedBig = skippedBig
+}
+
 /** sessions skipped by the per-file size cap on the last search (receipt) */
 let lastSkippedBig = 0
 export function lastHistorySkippedBig(): number {
   return lastSkippedBig
-}
-
-function historyFingerprint(vfs: Vfs, files: string[]): string | null {
-  try {
-    const parts: string[] = []
-    for (const file of files) {
-      const stat = vfs.stat(`/home/user/.cell/sessions/${file}`)
-      if (stat === null) return null
-      parts.push(`${file}:${stat.size}:${stat.mtime}`)
-    }
-    return parts.join(',')
-  } catch {
-    return null
-  }
 }
 
 /**
@@ -65,53 +174,21 @@ export function searchHistory(vfs: Vfs, query: string, limit = 8): HistoryHit[] 
   if (needle === '') return []
   const terms = needle.split(/\s+/).filter((t) => t.length > 1)
   if (terms.length === 0) return []
-  const files = listSessions(vfs).slice(0, MAX_HISTORY_SCANNED)
-  // memoize exact repeats (same query, unchanged session set): an agent
-  // that history_searches in a loop must not re-parse 200 files per turn
-  const fingerprint = historyFingerprint(vfs, files)
-  const cacheKey = fingerprint === null ? null : `${needle}::${fingerprint}`
-  if (cacheKey !== null) {
-    const cached = historyCache.get(cacheKey)
-    if (cached !== undefined) return cached.slice(0, Math.max(1, Math.min(20, limit)))
-  }
-  const hits: HistoryHit[] = []
-  let skippedBig = 0
-  lastSkippedBig = 0
-  for (const file of files) {
-    const id = file.replace(/\.json$/, '')
-    // skip the pathological: a single 100KB tool dump would otherwise
-    // dominate every search (receipt appended at the end)
-    try {
-      const size = vfs.stat(`/home/user/.cell/sessions/${file}`)?.size ?? 0
-      if (size > MAX_HISTORY_FILE_BYTES) {
-        skippedBig++
-        continue
-      }
-    } catch {
-      continue
-    }
-    let loaded: ReturnType<typeof loadSession>
-    try {
-      loaded = loadSession(vfs, id)
-    } catch {
-      continue
-    }
-    if ('error' in loaded) continue
-    const session = loaded.session
-    const texts: string[] = [session.prompt, session.title ?? '']
-    for (const turn of session.turns ?? []) {
-      if (typeof turn.text === 'string') texts.push(turn.text)
-      // tool outputs are searchable too (and redacted below) — errors and
-      // command output are the most-asked-about history
-      for (const result of turn.toolResults ?? []) {
-        if (typeof result.content === 'string') texts.push(result.content)
-      }
-    }
-    const haystack = texts.join('\n')
-    const lower = haystack.toLowerCase()
+
+  const cache = getCache(vfs)
+  syncCache(vfs, cache)
+  lastSkippedBig = cache.activeSkippedBig
+
+  const docs = cache.activeDocs
+  const scored: { doc: IndexedSession; score: number; first: number }[] = []
+
+  for (let i = 0; i < docs.length; i++) {
+    const doc = docs[i]
+    const lower = doc.lower
     let score = 0
     let first = -1
-    for (const term of terms) {
+    for (let t = 0; t < terms.length; t++) {
+      const term = terms[t]
       let at = lower.indexOf(term)
       let count = 0
       while (at !== -1 && count < 20) {
@@ -122,26 +199,21 @@ export function searchHistory(vfs: Vfs, query: string, limit = 8): HistoryHit[] 
       score += count
     }
     if (score === 0) continue
-    // defense in depth: sessions are redacted at save time, but legacy or
-    // hand-written files may not be — never surface a raw secret in a hit
-    const rawSnippet = first === -1 ? haystack.slice(0, 200).replace(/\s+/g, ' ') : snippetAround(haystack, first)
-    hits.push({
-      sessionId: id,
-      title: session.title ?? null,
-      startedAt: session.startedAt ?? null,
+    scored.push({ doc, score, first })
+  }
+
+  scored.sort((a, b) => b.score - a.score || String(b.doc.startedAt).localeCompare(String(a.doc.startedAt)))
+  const capped = Math.max(1, Math.min(20, limit))
+  const top = scored.slice(0, capped)
+  return top.map(({ doc, score, first }) => {
+    const rawSnippet =
+      first === -1 ? doc.haystack.slice(0, 200).replace(/\s+/g, ' ') : snippetAround(doc.haystack, first)
+    return {
+      sessionId: doc.id,
+      title: doc.title,
+      startedAt: doc.startedAt,
       snippet: redactSecrets(rawSnippet),
       score,
-    })
-  }
-  hits.sort((a, b) => b.score - a.score || String(b.startedAt).localeCompare(String(a.startedAt)))
-  lastSkippedBig = skippedBig
-  const out = hits.slice(0, Math.max(1, Math.min(20, limit)))
-  if (cacheKey !== null) {
-    if (historyCache.size >= HISTORY_CACHE_MAX) {
-      const oldest = historyCache.keys().next()
-      if (!oldest.done) historyCache.delete(oldest.value)
     }
-    historyCache.set(cacheKey, out)
-  }
-  return out
+  })
 }

@@ -35,6 +35,7 @@ export function wrapProtectedVfs(raw: Vfs): Vfs {
   }
 
   const wrapped: Vfs = {
+    ...(raw.revision !== undefined ? { revision: () => raw.revision!() } : {}),
     exists: (path) => !isProtectedPath(normalized(path)) && raw.exists(path),
     isFile: (path) => !isProtectedPath(normalized(path)) && raw.isFile(path),
     isDir: (path) => !isProtectedPath(normalized(path)) && raw.isDir(path),
@@ -53,6 +54,32 @@ export function wrapProtectedVfs(raw: Vfs): Vfs {
     delete: (path) => { guardWrite(path); raw.delete(path) },
     rename: (from, to) => { guardWrite(from); guardWrite(to); raw.rename(from, to) },
     listAllFiles: () => raw.listAllFiles().filter((path) => !isProtectedPath(normalized(path))),
+    ...(raw.listFilesUnder !== undefined
+      ? {
+          listFilesUnder: (prefix: string) => {
+            const p = normalized(prefix)
+            if (isProtectedPath(p)) return []
+            return raw.listFilesUnder!(p).filter((path) => !isProtectedPath(path))
+          },
+        }
+      : {}),
+    ...(raw.forEachFile !== undefined
+      ? {
+          forEachFile: (cb, skipDir) =>
+            raw.forEachFile!(
+              (path, content, cachedBytes) => {
+                if (!isProtectedPath(path)) cb(path, content, cachedBytes)
+              },
+              (dir) => isProtectedPath(dir) || (skipDir !== undefined && skipDir(dir)),
+            ),
+        }
+      : {}),
+    ...(raw.listEmptyDirs !== undefined
+      ? {
+          listEmptyDirs: (skipDir) =>
+            raw.listEmptyDirs!((dir) => isProtectedPath(dir) || (skipDir !== undefined && skipDir(dir))),
+        }
+      : {}),
     snapshot: () => {
       const all = raw.snapshot()
       const out: VfsFileMap = {}

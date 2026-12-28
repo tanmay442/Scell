@@ -77,15 +77,31 @@ async function loadGit(): Promise<GitModule> {
 // ---- text/binary classification -------------------------------------------
 
 const utf8Strict = new TextDecoder('utf-8', { fatal: true })
+const utf8Lossy = new TextDecoder('utf-8', { fatal: false })
 
 /**
  * The VFS stores text and bytes separately (editors and the typechecker read
  * text; packfiles and indexes are bytes). MEMFS only has bytes — this decides
  * which kind a synced-back file is. Text = strict UTF-8 with no control
  * characters beyond tab/newline/CR/FF/ESC.
+ *
+ * Fast path: single byte scan rejects binaries/control chars immediately
+ * without calling TextDecoder (no thrown exceptions on packfiles), and pure
+ * ASCII files return true with zero UTF-8 decoding.
  */
 export function looksLikeText(bytes: Uint8Array): boolean {
-  if (bytes.byteLength === 0) return true
+  const len = bytes.byteLength
+  if (len === 0) return true
+  let hasNonAscii = false
+  for (let i = 0; i < len; i++) {
+    const b = bytes[i]
+    if (b < 32) {
+      if (b !== 9 && b !== 10 && b !== 13 && b !== 12 && b !== 27) return false
+    } else if (b >= 0x80) {
+      hasNonAscii = true
+    }
+  }
+  if (!hasNonAscii) return true
   let text: string
   try {
     text = utf8Strict.decode(bytes)
@@ -93,26 +109,40 @@ export function looksLikeText(bytes: Uint8Array): boolean {
     return false
   }
   for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i)
-    if (code < 32 && code !== 9 && code !== 10 && code !== 13 && code !== 12 && code !== 27) return false
-    if (code === 0xfffd) return false
+    if (text.charCodeAt(i) === 0xfffd) return false
   }
   return true
 }
 
 // ---- repo discovery: real .git directories in the VFS ----------------------
 
-/** Every worktree whose `.git` exists in the VFS (a dir with HEAD, or a linked file). */
+/** Every worktree whose `.git` exists in the VFS (a dir with HEAD, or a linked file).
+ * Walks directory structure directly, pruning node_modules and .git internals. */
 export function findGitRepos(vfs: Vfs): string[] {
   const roots = new Set<string>()
-  for (const path of vfs.listAllFiles()) {
-    if (path.endsWith('/.git/HEAD') && vfs.isFile(path)) {
-      roots.add(path.slice(0, -'/.git/HEAD'.length) || '/')
-    } else if (path.endsWith('/.git') && vfs.isFile(path)) {
-      // submodule / worktree pointer file ("gitdir: …") — still a repo root
-      roots.add(path.slice(0, -'/.git'.length) || '/')
+  const walk = (dir: string) => {
+    let names: string[]
+    try {
+      names = vfs.readDir(dir)
+    } catch {
+      return
+    }
+    const base = dir === '/' ? '' : dir
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i]
+      if (name === 'node_modules') continue
+      const child = `${base}/${name}`
+      if (name === '.git') {
+        if (vfs.isFile(child) || vfs.isFile(`${child}/HEAD`)) {
+          roots.add(dir)
+        }
+        // never descend into .git internals
+        continue
+      }
+      if (vfs.isDir(child)) walk(child)
     }
   }
+  walk('/')
   return [...roots].sort()
 }
 
@@ -150,9 +180,107 @@ function memfsRemoveRecursive(mod: GitModule, path: string) {
 }
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.byteLength !== b.byteLength) return false
-  for (let i = 0; i < a.byteLength; i++) if (a[i] !== b[i]) return false
+  const len = a.byteLength
+  if (len !== b.byteLength) return false
+  if (a === b || len === 0) return true
+  if (a[0] !== b[0] || a[len - 1] !== b[len - 1]) return false
+  let i = 0
+  if (len >= 32 && (a.byteOffset & 3) === 0 && (b.byteOffset & 3) === 0) {
+    const words = len >>> 2
+    const wa = new Uint32Array(a.buffer, a.byteOffset, words)
+    const wb = new Uint32Array(b.buffer, b.byteOffset, words)
+    for (let w = 0; w < words; w++) {
+      if (wa[w] !== wb[w]) return false
+    }
+    i = words << 2
+  }
+  for (; i < len; i++) if (a[i] !== b[i]) return false
   return true
+}
+
+/**
+ * Incremental VFS <-> MEMFS sync state: tracks which VFS currently owns the
+ * singleton Emscripten MEMFS mirror and watches its mutations so repeated
+ * git commands only sync changed files (0 work when nothing changed!) instead
+ * of re-reading and byte-comparing every file in the workspace.
+ */
+interface MemfsMirrorState {
+  mod: GitModule
+  vfs: Vfs
+  unwatch: () => void
+  fullResync: boolean
+  dirtyWrites: Set<string>
+  dirtyDeletes: Set<string>
+  memfsDirs: Set<string>
+  selfSyncing: boolean
+  lastGitconfig: string | null | undefined
+  /** Revision-keyed read-only git command result cache (invalidated on any VFS mutation). */
+  roCacheRev: number
+  roCache: Map<string, CommandResult>
+}
+
+let activeMirror: MemfsMirrorState | null = null
+
+function invalidateGitMirror(): void {
+  if (activeMirror !== null) {
+    activeMirror.unwatch()
+    activeMirror = null
+  }
+}
+
+function ensureMirrorFor(mod: GitModule, vfs: Vfs): MemfsMirrorState {
+  if (activeMirror !== null && activeMirror.mod === mod && activeMirror.vfs === vfs) {
+    return activeMirror
+  }
+  invalidateGitMirror()
+  const state: MemfsMirrorState = {
+    mod,
+    vfs,
+    unwatch: () => {},
+    fullResync: true,
+    dirtyWrites: new Set(),
+    dirtyDeletes: new Set(),
+    memfsDirs: new Set(['/']),
+    selfSyncing: false,
+    lastGitconfig: undefined,
+    roCacheRev: -1,
+    roCache: new Map(),
+  }
+  // Only rely on watch-driven incremental sync when the Vfs supports revision()
+  // (in-memory Vfs and its wrappers always fire watch events; DiskVfs does not).
+  if (vfs.revision !== undefined) {
+    state.unwatch = vfs.watch((event) => {
+      if (state.selfSyncing || state.fullResync) return
+      if (event.kind === 'write' && event.path === '/') {
+        state.fullResync = true
+        state.dirtyWrites.clear()
+        state.dirtyDeletes.clear()
+        return
+      }
+      if (isMemfsSkip(event.path)) return
+      if (event.kind === 'write') {
+        state.dirtyWrites.add(event.path)
+        state.dirtyDeletes.delete(event.path)
+      } else if (event.kind === 'mkdir') {
+        // empty dirs are materialized on demand
+      } else if (event.kind === 'delete') {
+        state.dirtyDeletes.add(event.path)
+        state.dirtyWrites.delete(event.path)
+      } else if (event.kind === 'rename') {
+        state.fullResync = true
+        state.dirtyWrites.clear()
+        state.dirtyDeletes.clear()
+      }
+    })
+  }
+  activeMirror = state
+  return state
+}
+
+function ensureMemfsDir(state: MemfsMirrorState, dir: string): void {
+  if (state.memfsDirs.has(dir)) return
+  state.mod.FS.mkdirTree(dir)
+  state.memfsDirs.add(dir)
 }
 
 /** Bridge the user's ~/.gitconfig into libgit2's emscripten HOME before each run. */
@@ -172,7 +300,7 @@ function pullUserConfig(mod: GitModule, vfs: Vfs): void {
   try {
     const bytes = mod.FS.readFile(GITCONFIG_MEMFS)
     if (!looksLikeText(bytes)) return
-    const text = new TextDecoder().decode(bytes)
+    const text = utf8Lossy.decode(bytes)
     if (text !== vfs.read(`${HOME}/.gitconfig`)) vfs.write(`${HOME}/.gitconfig`, text)
   } catch {
     // never written — nothing to mirror
@@ -189,13 +317,58 @@ async function prepareGit(vfs: Vfs, gitCwd: string): Promise<GitModule> {
   return mod
 }
 
-/** VFS workspace -> MEMFS, .git included: real files both sides. */
+/** VFS workspace -> MEMFS, .git included: incremental when watching an in-memory VFS. */
 function syncVfsToMemfs(mod: GitModule, vfs: Vfs): void {
+  const state = ensureMirrorFor(mod, vfs)
+
+  // Fast incremental path: only sync the exact dirty paths since the last git call!
+  if (vfs.revision !== undefined && !state.fullResync) {
+    if (state.dirtyWrites.size === 0 && state.dirtyDeletes.size === 0) return
+    for (const delPath of state.dirtyDeletes) {
+      try {
+        memfsRemoveRecursive(mod, delPath)
+      } catch {
+        // already gone
+      }
+      state.memfsDirs.delete(delPath)
+    }
+    state.dirtyDeletes.clear()
+    for (const path of state.dirtyWrites) {
+      const bytes = vfs.readBytes(path)
+      if (bytes === null) {
+        try {
+          mod.FS.unlink(path)
+        } catch {
+          // already gone
+        }
+        continue
+      }
+      try {
+        ensureMemfsDir(state, path.slice(0, path.lastIndexOf('/')) || '/')
+        mod.FS.writeFile(path, bytes)
+      } catch {
+        // skip unwritable entries
+      }
+    }
+    state.dirtyWrites.clear()
+    return
+  }
+
+  // Full initial/fallback sync
   const wanted = new Map<string, Uint8Array>()
-  for (const path of vfs.listAllFiles()) {
-    if (isMemfsSkip(path)) continue
-    const bytes = vfs.readBytes(path)
-    if (bytes !== null) wanted.set(path, bytes)
+  const skipDir = (dir: string) => isMemfsSkip(dir) || dir.endsWith('/node_modules')
+  if (vfs.forEachFile !== undefined) {
+    vfs.forEachFile((path, content, cachedBytes) => {
+      if (isMemfsSkip(path)) return
+      const bytes = typeof content === 'string' ? (cachedBytes ?? vfs.readBytes(path)) : content
+      if (bytes !== null) wanted.set(path, bytes)
+    }, skipDir)
+  } else {
+    for (const path of vfs.listAllFiles()) {
+      if (isMemfsSkip(path)) continue
+      const bytes = vfs.readBytes(path)
+      if (bytes !== null) wanted.set(path, bytes)
+    }
   }
   const removeMissing = (dir: string) => {
     let names: string[]
@@ -219,9 +392,11 @@ function syncVfsToMemfs(mod: GitModule, vfs: Vfs): void {
     }
   }
   removeMissing(GIT_ROOT)
+  state.memfsDirs.clear()
+  state.memfsDirs.add('/')
   for (const [path, bytes] of wanted) {
     try {
-      mod.FS.mkdirTree(path.slice(0, path.lastIndexOf('/')) || '/')
+      ensureMemfsDir(state, path.slice(0, path.lastIndexOf('/')) || '/')
       const existing = mod.FS.analyzePath(path).exists
       if (!existing || !bytesEqual(mod.FS.readFile(path), bytes)) {
         mod.FS.writeFile(path, bytes)
@@ -230,6 +405,9 @@ function syncVfsToMemfs(mod: GitModule, vfs: Vfs): void {
       // skip unwritable entries — the command itself still runs
     }
   }
+  state.dirtyWrites.clear()
+  state.dirtyDeletes.clear()
+  state.fullResync = vfs.revision === undefined
 }
 
 /**
@@ -238,45 +416,90 @@ function syncVfsToMemfs(mod: GitModule, vfs: Vfs): void {
  * by design: a filesystem surprise must never lose the command's output.
  */
 function syncMemfsToVfs(mod: GitModule, vfs: Vfs): void {
-  const present = new Set<string>()
-  let walkOk = true
-  const walk = (dir: string) => {
-    let names: string[]
-    try {
-      names = mod.FS.readdir(dir)
-    } catch {
-      walkOk = false
-      return
-    }
-    for (const name of names) {
-      if (name === '.' || name === '..') continue
-      const path = dir === '/' ? `/${name}` : `${dir}/${name}`
-      if (isMemfsSkip(path)) continue
-      if (isDir(mod, path)) walk(path)
-      else {
-        try {
-          present.add(path)
-          const bytes = mod.FS.readFile(path)
-          const current = vfs.readBytes(path)
-          if (current === null || !bytesEqual(current, bytes)) {
-            // copy: MEMFS may hand back a view over its own buffer
-            const copy = new Uint8Array(bytes)
-            if (looksLikeText(copy)) vfs.write(path, new TextDecoder().decode(copy))
-            else vfs.writeBytes(path, copy)
+  const mirror = activeMirror && activeMirror.mod === mod && activeMirror.vfs === vfs ? activeMirror : null
+  if (mirror !== null) mirror.selfSyncing = true
+  try {
+    const present = new Set<string>()
+    let walkOk = true
+    const walk = (dir: string) => {
+      let names: string[]
+      try {
+        names = mod.FS.readdir(dir)
+      } catch {
+        walkOk = false
+        return
+      }
+      for (const name of names) {
+        if (name === '.' || name === '..') continue
+        const path = dir === '/' ? `/${name}` : `${dir}/${name}`
+        if (isMemfsSkip(path)) continue
+        if (isDir(mod, path)) walk(path)
+        else {
+          try {
+            present.add(path)
+            const bytes = mod.FS.readFile(path)
+            const current = vfs.readBytes(path)
+            if (current === null || !bytesEqual(current, bytes)) {
+              // copy: MEMFS may hand back a view over its own buffer
+              const copy = new Uint8Array(bytes)
+              if (looksLikeText(copy)) vfs.write(path, utf8Lossy.decode(copy))
+              else vfs.writeBytes(path, copy)
+            }
+          } catch {
+            // unreadable entry — skip rather than fail the whole sync
           }
-        } catch {
-          // unreadable entry — skip rather than fail the whole sync
         }
       }
     }
-  }
-  walk(GIT_ROOT)
-  // only delete when the walk succeeded — a failed walk saw nothing
-  if (walkOk) {
-    for (const path of vfs.listAllFiles()) {
-      if (isMemfsSkip(path)) continue
-      if (!present.has(path)) vfs.delete(path)
+    walk(GIT_ROOT)
+    // only delete when the walk succeeded — a failed walk saw nothing
+    if (walkOk) {
+      const toDelete: string[] = []
+      const skipDir = (dir: string) => isMemfsSkip(dir) || dir.endsWith('/node_modules')
+      if (vfs.forEachFile !== undefined) {
+        vfs.forEachFile((path) => {
+          if (!isMemfsSkip(path) && !present.has(path)) toDelete.push(path)
+        }, skipDir)
+      } else {
+        for (const path of vfs.listAllFiles()) {
+          if (!isMemfsSkip(path) && !present.has(path)) toDelete.push(path)
+        }
+      }
+      for (let i = 0; i < toDelete.length; i++) vfs.delete(toDelete[i])
     }
+  } finally {
+    if (mirror !== null) mirror.selfSyncing = false
+  }
+}
+
+/** Read-only git subcommands that never mutate the working tree or .git/ objects. */
+function isReadOnlyGitCommand(lgArgs: string[]): boolean {
+  const cmd = lgArgs[0]
+  switch (cmd) {
+    case 'status':
+    case 'log':
+    case 'diff':
+    case 'show':
+    case 'rev-parse':
+    case 'ls-files':
+    case 'describe':
+    case 'shortlog':
+    case 'blame':
+    case 'cat-file':
+    case 'rev-list':
+    case 'help':
+    case '--version':
+    case '-v':
+      return true
+    case 'branch':
+      // list-only when no positional branch name and no mutating flags
+      return lgArgs.slice(1).every((a) => a === '-a' || a === '--all' || a === '-r' || a === '--remotes' || a === '-v' || a === '-vv' || a === '--list')
+    case 'remote':
+      return lgArgs.length === 1 || (lgArgs.length === 2 && (lgArgs[1] === '-v' || lgArgs[1] === '--verbose'))
+    case 'tag':
+      return lgArgs.length === 1 || (lgArgs.length === 2 && (lgArgs[1] === '-l' || lgArgs[1] === '--list'))
+    default:
+      return false
   }
 }
 
@@ -818,6 +1041,17 @@ async function gitCommandImpl(vfs: Vfs, args: string[], opts: { cwd: string; pro
     return runCloneFlow(vfs, lgArgs.slice(1), gitCwd, opts.progress)
   }
 
+  // Fast path: read-only git commands (status, log, diff, branch, rev-parse)
+  // are pure functions of (VFS revision, cwd, args). When nothing in the VFS
+  // has mutated since the last call, serve directly from the revision cache!
+  const readOnly = isReadOnlyGitCommand(lgArgs)
+  const vfsRev = vfs.revision !== undefined ? vfs.revision() : -1
+  const roKey = readOnly && vfsRev !== -1 ? `${gitCwd}\0${lgArgs.join('\0')}` : null
+  if (roKey !== null && activeMirror !== null && activeMirror.vfs === vfs && activeMirror.roCacheRev === vfsRev) {
+    const cached = activeMirror.roCache.get(roKey)
+    if (cached !== undefined) return { ...cached }
+  }
+
   let mod: GitModule
   try {
     mod = await prepareGit(vfs, gitCwd)
@@ -851,9 +1085,21 @@ async function gitCommandImpl(vfs: Vfs, args: string[], opts: { cwd: string; pro
       exitCode: 1,
     }
   }
-  syncMemfsToVfs(mod, vfs)
-  pullUserConfig(mod, vfs)
-  return finish(run)
+  if (!readOnly) {
+    syncMemfsToVfs(mod, vfs)
+    pullUserConfig(mod, vfs)
+  }
+  const result = finish(run)
+  if (roKey !== null && activeMirror !== null && activeMirror.vfs === vfs) {
+    if (activeMirror.roCacheRev !== vfsRev) {
+      activeMirror.roCache.clear()
+      activeMirror.roCacheRev = vfsRev
+    }
+    if (activeMirror.roCache.size < 64) {
+      activeMirror.roCache.set(roKey, result)
+    }
+  }
+  return result
 }
 
 function normalizePath(p: string): string {

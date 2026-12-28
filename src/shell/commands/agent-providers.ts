@@ -35,7 +35,7 @@ import type { ToolCall, ToolInfo } from './agent-tools'
  * function tools) — unchanged from before.
  */
 
-export type ProviderKind = 'anthropic' | 'openai' | 'meta' | 'compat'
+export type ProviderKind = 'anthropic' | 'openai' | 'meta' | 'compat' | 'gemini'
 
 /** Providers that speak the OpenAI chat-completions shape. */
 export const isOpenAIShaped = (provider: ProviderKind): boolean => provider === 'openai' || provider === 'compat'
@@ -46,22 +46,31 @@ export interface AgentConfig {
   model: string
   /** 'full' (default): ask-tools run ungated; 'ask': per-call approval */
   permission?: 'full' | 'ask'
-  /** reasoning effort for the meta transport (minimal..xhigh) */
+  /** reasoning effort for the meta/gemini transport (minimal..xhigh) */
   thinking?: string
   maxOutputTokens?: number
   /** compat provider only: API root, e.g. https://api.x.ai/v1 */
   baseURL?: string
 }
 
+export interface TokenUsage {
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+}
+
 export interface ModelTurn {
   text: string
   calls: ToolCall[]
   truncated: boolean
+  usage?: TokenUsage
 }
 
 export interface ProviderState {
   anthropicMessages: { role: 'user' | 'assistant'; content: unknown }[]
   openaiMessages: { role: string; content: unknown }[]
+  geminiContents: { role: 'user' | 'model'; parts: Record<string, unknown>[] }[]
   metaResponseId: string | null
   metaFirstInput: { role: string; content: Record<string, unknown>[] } | null
   /** new user text awaiting send on the chained (previous_response_id) path */
@@ -122,9 +131,14 @@ export function newProviderState(prompt: string, images: ImageAttachment[] = [])
             image_url: { url: `data:${img.mime};base64,${img.base64}` },
           })),
         ]
+  const geminiParts: Record<string, unknown>[] = [
+    { text: prompt },
+    ...images.map((img) => ({ inlineData: { mimeType: img.mime, data: img.base64 } })),
+  ]
   return {
     anthropicMessages: [{ role: 'user', content: anthropicContent }],
     openaiMessages: [{ role: 'user', content: openaiContent }],
+    geminiContents: [{ role: 'user', parts: geminiParts }],
     metaResponseId: null,
     metaFirstInput: {
       role: 'user',
@@ -144,6 +158,7 @@ export function emptyProviderState(): ProviderState {
   return {
     anthropicMessages: [],
     openaiMessages: [],
+    geminiContents: [],
     metaResponseId: null,
     metaFirstInput: null,
     metaPendingUser: null,
@@ -152,7 +167,25 @@ export function emptyProviderState(): ProviderState {
 }
 
 function toAnthropicTools(entries: ToolInfo[]) {
-  return entries.map((entry) => ({ name: entry.name, description: entry.description, input_schema: entry.parameters }))
+  return entries.map((entry, idx) => ({
+    name: entry.name,
+    description: entry.description,
+    input_schema: entry.parameters,
+    ...(idx === entries.length - 1 ? { cache_control: { type: 'ephemeral' } } : {}),
+  }))
+}
+
+function toGeminiTools(entries: ToolInfo[]) {
+  if (entries.length === 0) return undefined
+  return [
+    {
+      functionDeclarations: entries.map((entry) => ({
+        name: entry.name,
+        description: entry.description,
+        parameters: entry.parameters,
+      })),
+    },
+  ]
 }
 
 function toOpenAITools(entries: ToolInfo[]) {
@@ -375,14 +408,122 @@ export async function callModel(
   try {
     if (signal?.aborted) return { error: 'stopped by user' }
     if (config.provider === 'meta') return callMeta(config, state, entries, systemPrompt, onProgress, history, signal)
-    if (config.provider === 'anthropic') return callAnthropic(config, state, entries, systemPrompt, signal)
+    if (config.provider === 'anthropic') return callAnthropic(config, state, entries, systemPrompt, onProgress, signal)
+    if (config.provider === 'gemini') return callGemini(config, state, entries, systemPrompt, onProgress, signal)
     const url = config.provider === 'compat'
       ? `${(config.baseURL ?? '').replace(/\/+$/, '')}/chat/completions`
       : 'https://api.openai.com/v1/chat/completions'
-    return callOpenAI(config, state, entries, systemPrompt, url, signal)
+    return callOpenAI(config, state, entries, systemPrompt, url, onProgress, signal)
   } catch (err) {
     const hint = err instanceof TypeError ? ' (network/CORS — the browser could not reach the API)' : ''
     return { error: `${err instanceof Error ? err.message : String(err)}${hint}` }
+  }
+}
+
+async function readAnthropicStream(
+  response: Response,
+  onProgress: (line: string) => void,
+): Promise<ModelTurn> {
+  const textParts: string[] = []
+  const toolBlocks = new Map<number, { id: string; name: string; json: string }>()
+  let stopReason = ''
+  let inputTokens = 0
+  let outputTokens = 0
+  let cacheReadTokens = 0
+  let cacheWriteTokens = 0
+  let streamed = 0
+  let capped = false
+
+  const consumeEvent = (rawEvent: string) => {
+    for (const line of rawEvent.split(/\r?\n/)) {
+      if (!line.startsWith('data:')) continue
+      const payload = line.slice(5).trim()
+      if (!payload || payload === '[DONE]') continue
+      let ev: Record<string, unknown>
+      try {
+        ev = JSON.parse(payload) as Record<string, unknown>
+      } catch {
+        continue
+      }
+      const type = String(ev.type ?? '')
+      if (type === 'message_start') {
+        const msg = ev.message as { usage?: { input_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } } | undefined
+        if (msg?.usage) {
+          inputTokens += msg.usage.input_tokens ?? 0
+          cacheReadTokens += msg.usage.cache_read_input_tokens ?? 0
+          cacheWriteTokens += msg.usage.cache_creation_input_tokens ?? 0
+        }
+      } else if (type === 'content_block_start') {
+        const idx = Number(ev.index ?? 0)
+        const block = ev.content_block as { type?: string; id?: string; name?: string } | undefined
+        if (block?.type === 'tool_use') {
+          toolBlocks.set(idx, { id: block.id ?? '', name: block.name ?? '', json: '' })
+        }
+      } else if (type === 'content_block_delta') {
+        const idx = Number(ev.index ?? 0)
+        const delta = ev.delta as { type?: string; text?: string; partial_json?: string } | undefined
+        if (delta?.type === 'text_delta' && typeof delta.text === 'string') {
+          textParts.push(delta.text)
+          if (!capped) {
+            streamed += delta.text.length
+            if (streamed <= 200_000) onProgress(delta.text)
+            else {
+              capped = true
+              onProgress(`… [truncated streamed output]`)
+            }
+          }
+        } else if (delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
+          const tb = toolBlocks.get(idx)
+          if (tb) tb.json += delta.partial_json
+        }
+      } else if (type === 'message_delta') {
+        const delta = ev.delta as { stop_reason?: string } | undefined
+        if (delta?.stop_reason) stopReason = delta.stop_reason
+        const usage = ev.usage as { output_tokens?: number } | undefined
+        if (usage?.output_tokens) outputTokens += usage.output_tokens
+      }
+    }
+  }
+
+  const reader = response.body?.getReader()
+  if (!reader) {
+    for (const chunk of (await response.text()).split(/\r?\n\r?\n/)) consumeEvent(chunk)
+  } else {
+    const dec = new TextDecoder()
+    let buf = ''
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (value) buf += dec.decode(value, { stream: !done })
+      let sep = buf.indexOf('\n\n')
+      while (sep !== -1) {
+        consumeEvent(buf.slice(0, sep))
+        buf = buf.slice(sep + 2)
+        sep = buf.indexOf('\n\n')
+      }
+      if (done) {
+        if (buf.trim()) consumeEvent(buf)
+        break
+      }
+    }
+  }
+
+  const calls: ToolCall[] = [...toolBlocks.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, tb]) => {
+      let input: Record<string, unknown> = {}
+      try {
+        input = tb.json ? (JSON.parse(tb.json) as Record<string, unknown>) : {}
+      } catch {
+        input = {}
+      }
+      return { id: tb.id, name: tb.name, input }
+    })
+
+  return {
+    text: textParts.join(''),
+    calls,
+    truncated: stopReason === 'max_tokens',
+    usage: inputTokens || outputTokens ? { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } : undefined,
   }
 }
 
@@ -391,8 +532,11 @@ async function callAnthropic(
   state: ProviderState,
   entries: ToolInfo[],
   systemPrompt: string,
+  onProgress?: (line: string) => void,
   signal?: AbortSignal,
 ): Promise<ModelTurn | { error: string }> {
+  const wantStream = onProgress !== undefined
+  const messages = coalesceAnthropicUsers(state.anthropicMessages)
   const response = await fetchWithRetry('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     signal: mergedSignal(120_000, signal),
@@ -400,28 +544,149 @@ async function callAnthropic(
       'content-type': 'application/json',
       'x-api-key': config.apiKey,
       'anthropic-version': '2023-06-01',
+      'anthropic-beta': 'prompt-caching-2024-07-31',
       'anthropic-dangerous-direct-browser-access': 'true',
+      ...(wantStream ? { accept: 'text/event-stream' } : {}),
     },
     body: JSON.stringify({
       model: config.model,
       max_tokens: config.maxOutputTokens ?? 8192,
-      system: systemPrompt,
-      messages: state.anthropicMessages,
+      system: [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }],
+      messages,
       tools: toAnthropicTools(entries),
+      ...(wantStream ? { stream: true } : {}),
     }),
   })
   if (!response.ok) {
     return { error: `anthropic ${response.status}: ${redactSecrets((await response.text()).slice(0, 300))}` }
   }
+  const ct = (response.headers.get('content-type') ?? '').toLowerCase()
+  if (wantStream && ct.includes('text/event-stream')) {
+    return readAnthropicStream(response, onProgress)
+  }
   const data = (await response.json()) as {
     stop_reason?: string
+    usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number }
     content: { type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }[]
   }
   const text = (data.content ?? []).filter((block) => block.type === 'text').map((block) => block.text ?? '').join('\n')
   const calls = (data.content ?? [])
     .filter((block) => block.type === 'tool_use')
     .map((block) => ({ id: block.id ?? '', name: block.name ?? '', input: block.input ?? {} }))
-  return { text, calls, truncated: data.stop_reason === 'max_tokens' }
+  const usage: TokenUsage | undefined = data.usage
+    ? {
+        inputTokens: data.usage.input_tokens ?? 0,
+        outputTokens: data.usage.output_tokens ?? 0,
+        cacheReadTokens: data.usage.cache_read_input_tokens,
+        cacheWriteTokens: data.usage.cache_creation_input_tokens,
+      }
+    : undefined
+  return { text, calls, truncated: data.stop_reason === 'max_tokens', usage }
+}
+
+async function readOpenAIStream(
+  response: Response,
+  onProgress: (line: string) => void,
+): Promise<ModelTurn> {
+  const textParts: string[] = []
+  const toolAcc = new Map<number, { id: string; name: string; args: string }>()
+  let finishReason = ''
+  let usage: TokenUsage | undefined
+  let streamed = 0
+  let capped = false
+
+  const consumeLine = (line: string) => {
+    if (!line.startsWith('data:')) return
+    const payload = line.slice(5).trim()
+    if (!payload || payload === '[DONE]') return
+    let ev: {
+      choices?: Array<{
+        finish_reason?: string | null
+        delta?: {
+          content?: string | null
+          tool_calls?: Array<{ index?: number; id?: string; function?: { name?: string; arguments?: string } }>
+        }
+      }>
+      usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } }
+    }
+    try {
+      ev = JSON.parse(payload)
+    } catch {
+      return
+    }
+    if (ev.usage) {
+      usage = {
+        inputTokens: ev.usage.prompt_tokens ?? 0,
+        outputTokens: ev.usage.completion_tokens ?? 0,
+        cacheReadTokens: ev.usage.prompt_tokens_details?.cached_tokens,
+      }
+    }
+    const ch = ev.choices?.[0]
+    if (!ch) return
+    if (ch.finish_reason) finishReason = ch.finish_reason
+    const delta = ch.delta
+    if (!delta) return
+    if (typeof delta.content === 'string' && delta.content.length > 0) {
+      textParts.push(delta.content)
+      if (!capped) {
+        streamed += delta.content.length
+        if (streamed <= 200_000) onProgress(delta.content)
+        else {
+          capped = true
+          onProgress('… [truncated streamed output]')
+        }
+      }
+    }
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        const idx = tc.index ?? 0
+        let acc = toolAcc.get(idx)
+        if (!acc) {
+          acc = { id: '', name: '', args: '' }
+          toolAcc.set(idx, acc)
+        }
+        if (tc.id) acc.id = tc.id
+        if (tc.function?.name) acc.name += tc.function.name
+        if (tc.function?.arguments) acc.args += tc.function.arguments
+      }
+    }
+  }
+
+  const reader = response.body?.getReader()
+  if (!reader) {
+    for (const line of (await response.text()).split(/\r?\n/)) consumeLine(line)
+  } else {
+    const dec = new TextDecoder()
+    let buf = ''
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (value) buf += dec.decode(value, { stream: !done })
+      let nl = buf.indexOf('\n')
+      while (nl !== -1) {
+        consumeLine(buf.slice(0, nl))
+        buf = buf.slice(nl + 1)
+        nl = buf.indexOf('\n')
+      }
+      if (done) {
+        if (buf.trim()) consumeLine(buf)
+        break
+      }
+    }
+  }
+
+  const calls: ToolCall[] = [...toolAcc.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([idx, tc]) => {
+      let input: Record<string, unknown> = {}
+      try {
+        input = tc.args ? (JSON.parse(tc.args) as Record<string, unknown>) : {}
+      } catch {
+        input = {}
+      }
+      return { id: tc.id || `call_${idx}`, name: tc.name, input }
+    })
+
+  return { text: textParts.join(''), calls, truncated: finishReason === 'length', usage }
 }
 
 async function callOpenAI(
@@ -430,25 +695,37 @@ async function callOpenAI(
   entries: ToolInfo[],
   systemPrompt: string,
   url = 'https://api.openai.com/v1/chat/completions',
+  onProgress?: (line: string) => void,
   signal?: AbortSignal,
 ): Promise<ModelTurn | { error: string }> {
   if (url.startsWith('/chat/completions') || url === 'chat/completions') {
     return { error: 'compat provider needs "baseURL" in ~/.cell/agent.json (e.g. https://api.x.ai/v1)' }
   }
+  const wantStream = onProgress !== undefined
   const response = await fetchWithRetry(url, {
     method: 'POST',
     signal: mergedSignal(120_000, signal),
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}` },
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${config.apiKey}`,
+      ...(wantStream ? { accept: 'text/event-stream' } : {}),
+    },
     body: JSON.stringify({
       model: config.model,
       messages: [{ role: 'system', content: systemPrompt }, ...state.openaiMessages],
       tools: toOpenAITools(entries),
+      ...(wantStream ? { stream: true, ...(config.provider === 'openai' ? { stream_options: { include_usage: true } } : {}) } : {}),
     }),
   })
   if (!response.ok) {
     return { error: `${config.provider} ${response.status}: ${redactSecrets((await response.text()).slice(0, 300))}` }
   }
+  const ct = (response.headers.get('content-type') ?? '').toLowerCase()
+  if (wantStream && ct.includes('text/event-stream')) {
+    return readOpenAIStream(response, onProgress)
+  }
   const data = (await response.json()) as {
+    usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } }
     choices: { finish_reason?: string; message: { content?: string | null; tool_calls?: { id: string; function: { name: string; arguments: string } }[] } }[]
   }
   const message = data.choices[0]?.message
@@ -461,7 +738,129 @@ async function callOpenAI(
     }
     return { id: call.id, name: call.function.name, input }
   })
-  return { text: message?.content ?? '', calls, truncated: data.choices[0]?.finish_reason === 'length' }
+  const usage: TokenUsage | undefined = data.usage
+    ? {
+        inputTokens: data.usage.prompt_tokens ?? 0,
+        outputTokens: data.usage.completion_tokens ?? 0,
+        cacheReadTokens: data.usage.prompt_tokens_details?.cached_tokens,
+      }
+    : undefined
+  return { text: message?.content ?? '', calls, truncated: data.choices[0]?.finish_reason === 'length', usage }
+}
+
+/** Native Google Gemini v1beta transport (supports streaming SSE + tool calling + vision). */
+async function callGemini(
+  config: AgentConfig,
+  state: ProviderState,
+  entries: ToolInfo[],
+  systemPrompt: string,
+  onProgress?: (line: string) => void,
+  signal?: AbortSignal,
+): Promise<ModelTurn | { error: string }> {
+  const wantStream = onProgress !== undefined
+  const base = (config.baseURL ?? 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '')
+  const endpoint = wantStream
+    ? `${base}/models/${encodeURIComponent(config.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(config.apiKey)}`
+    : `${base}/models/${encodeURIComponent(config.model)}:generateContent?key=${encodeURIComponent(config.apiKey)}`
+  const tools = toGeminiTools(entries)
+  const response = await fetchWithRetry(endpoint, {
+    method: 'POST',
+    signal: mergedSignal(120_000, signal),
+    headers: {
+      'content-type': 'application/json',
+      ...(wantStream ? { accept: 'text/event-stream' } : {}),
+    },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+      contents: state.geminiContents,
+      ...(tools ? { tools } : {}),
+      generationConfig: {
+        maxOutputTokens: config.maxOutputTokens ?? 8192,
+      },
+    }),
+  })
+  if (!response.ok) {
+    return { error: `gemini ${response.status}: ${redactSecrets((await response.text()).slice(0, 300))}` }
+  }
+
+  type GeminiChunk = {
+    candidates?: Array<{
+      finishReason?: string
+      content?: { parts?: Array<{ text?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }> }
+    }>
+    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; cachedContentTokenCount?: number }
+  }
+
+  const textParts: string[] = []
+  const calls: ToolCall[] = []
+  let truncated = false
+  let usage: TokenUsage | undefined
+  let callSeq = 0
+
+  const consumeChunk = (data: GeminiChunk, emitDelta: boolean) => {
+    if (data.usageMetadata) {
+      usage = {
+        inputTokens: data.usageMetadata.promptTokenCount ?? 0,
+        outputTokens: data.usageMetadata.candidatesTokenCount ?? 0,
+        cacheReadTokens: data.usageMetadata.cachedContentTokenCount,
+      }
+    }
+    const cand = data.candidates?.[0]
+    if (!cand) return
+    if (cand.finishReason === 'MAX_TOKENS') truncated = true
+    for (const part of cand.content?.parts ?? []) {
+      if (typeof part.text === 'string' && part.text.length > 0) {
+        textParts.push(part.text)
+        if (emitDelta && onProgress) onProgress(part.text)
+      }
+      if (part.functionCall && part.functionCall.name) {
+        calls.push({
+          id: `gemini_call_${++callSeq}`,
+          name: part.functionCall.name,
+          input: (part.functionCall.args && typeof part.functionCall.args === 'object' ? part.functionCall.args : {}) as Record<string, unknown>,
+        })
+      }
+    }
+  }
+
+  const ct = (response.headers.get('content-type') ?? '').toLowerCase()
+  if (wantStream && ct.includes('text/event-stream')) {
+    const reader = response.body?.getReader()
+    const parseLine = (line: string) => {
+      if (!line.startsWith('data:')) return
+      const payload = line.slice(5).trim()
+      if (!payload || payload === '[DONE]') return
+      try {
+        consumeChunk(JSON.parse(payload) as GeminiChunk, true)
+      } catch {
+        // ignore malformed chunk
+      }
+    }
+    if (!reader) {
+      for (const line of (await response.text()).split(/\r?\n/)) parseLine(line)
+    } else {
+      const dec = new TextDecoder()
+      let buf = ''
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (value) buf += dec.decode(value, { stream: !done })
+        let nl = buf.indexOf('\n')
+        while (nl !== -1) {
+          parseLine(buf.slice(0, nl))
+          buf = buf.slice(nl + 1)
+          nl = buf.indexOf('\n')
+        }
+        if (done) {
+          if (buf.trim()) parseLine(buf)
+          break
+        }
+      }
+    }
+  } else {
+    consumeChunk((await response.json()) as GeminiChunk, false)
+  }
+
+  return { text: textParts.join(''), calls, truncated, usage }
 }
 
 async function callMeta(
@@ -748,6 +1147,11 @@ export function capLiveState(state: ProviderState): void {
     state.openaiMessages,
     (message) => message.role,
     (message) => message.role === 'tool',
+  )
+  capLog(
+    state.geminiContents,
+    (message) => message.role,
+    (message) => message.role === 'user' && message.parts.some((p) => 'functionResponse' in p),
   )
 }
 

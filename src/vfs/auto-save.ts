@@ -43,8 +43,62 @@ export function startAutoSave(
   let reflush = false
   const dirty = new Set<string>()
   const deleted = new Set<string>()
-  const known = new Set<string>(vfs.listAllFiles())
+  const known = new Set<string>()
+  /** Directory -> immediate child paths in `known` (or ancestor dirs with known descendants).
+   * Makes single-file delete O(1) and subtree delete/rename O(subtree) instead of O(total workspace). */
+  const dirChildren = new Map<string, Set<string>>()
   const maxAttempts = opts.maxAttempts ?? 3
+
+  const parentDirOf = (p: string): string => {
+    const i = p.lastIndexOf('/')
+    return i <= 0 ? '/' : p.slice(0, i)
+  }
+
+  const addKnown = (path: string) => {
+    if (known.has(path)) return
+    known.add(path)
+    let cur = path
+    while (cur !== '/') {
+      const parent = parentDirOf(cur)
+      let set = dirChildren.get(parent)
+      if (set === undefined) {
+        set = new Set<string>()
+        dirChildren.set(parent, set)
+      }
+      if (set.has(cur)) break
+      set.add(cur)
+      cur = parent
+    }
+  }
+
+  const detachFromParent = (path: string) => {
+    let cur = path
+    while (cur !== '/') {
+      const parent = parentDirOf(cur)
+      const set = dirChildren.get(parent)
+      if (set === undefined) break
+      set.delete(cur)
+      if (set.size > 0) break
+      dirChildren.delete(parent)
+      cur = parent
+    }
+  }
+
+  const collectSubtree = (path: string, out: string[]) => {
+    if (known.has(path)) out.push(path)
+    const children = dirChildren.get(path)
+    if (children !== undefined) {
+      for (const child of children) collectSubtree(child, out)
+    }
+  }
+
+  const resetKnown = (paths: Iterable<string>) => {
+    known.clear()
+    dirChildren.clear()
+    for (const p of paths) addKnown(p)
+  }
+
+  resetKnown(vfs.listAllFiles())
 
   const schedule = (ms = delayMs) => {
     if (stopped) return
@@ -52,14 +106,32 @@ export function startAutoSave(
     timer = setTimeout(() => void flushAsync(), ms)
   }
 
-  /** a removed subtree: forget every known path under it */
+  /** a removed subtree: forget every known path under it in O(subtree) instead of O(workspace) */
   const forget = (path: string) => {
-    for (const key of [...known]) {
-      if (key === path || key.startsWith(`${path}/`)) {
-        known.delete(key)
-        dirty.delete(key)
-        deleted.add(key)
+    if (!dirChildren.has(path)) {
+      if (known.delete(path)) {
+        dirty.delete(path)
+        deleted.add(path)
+        detachFromParent(path)
       }
+      return
+    }
+    const doomed: string[] = []
+    collectSubtree(path, doomed)
+    const removeDirMap = (dir: string) => {
+      const children = dirChildren.get(dir)
+      if (children !== undefined) {
+        for (const child of children) removeDirMap(child)
+        dirChildren.delete(dir)
+      }
+    }
+    removeDirMap(path)
+    detachFromParent(path)
+    for (let i = 0; i < doomed.length; i++) {
+      const key = doomed[i]
+      known.delete(key)
+      dirty.delete(key)
+      deleted.add(key)
     }
   }
 
@@ -187,13 +259,12 @@ export function startAutoSave(
       for (const key of known) {
         if (!current.has(key)) deleted.add(key)
       }
-      known.clear()
+      resetKnown(current)
       for (const file of current) {
-        known.add(file)
         dirty.add(file)
       }
     } else if (event.kind === 'write' || event.kind === 'mkdir') {
-      known.add(event.path)
+      addKnown(event.path)
       dirty.add(event.path)
       deleted.delete(event.path)
     } else if (event.kind === 'delete') {
@@ -201,18 +272,14 @@ export function startAutoSave(
     } else if (event.kind === 'rename' && event.to) {
       const from = event.path
       const to = event.to
-      const moved: string[] = []
-      for (const key of [...known]) {
-        if (key === from || key.startsWith(`${from}/`)) {
-          known.delete(key)
-          dirty.delete(key)
-          deleted.add(key)
-          moved.push(to + key.slice(from.length))
-        }
-      }
-      for (const path of moved) {
-        known.add(path)
-        dirty.add(path)
+      const affected: string[] = []
+      collectSubtree(from, affected)
+      forget(from)
+      for (let i = 0; i < affected.length; i++) {
+        const dest = to + affected[i].slice(from.length)
+        addKnown(dest)
+        dirty.add(dest)
+        deleted.delete(dest)
       }
     }
     schedule()

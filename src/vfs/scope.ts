@@ -102,17 +102,19 @@ export function scopeVfs(vfs: Vfs, dir: string, mounts?: Record<string, string>,
   /** Underlying absolute path for a scoped path, or null outside the grant. */
   function resolve(path: string): string | null {
     const normalized = vfsPath.normalize(path)
-    const grant = under(scopeRoot, normalized)
-      ? scopeRoot
-      : canonMounts.find((mount) => under(mount.from, normalized))?.from ?? null
-    if (grant === null) return null
-    const mapped = grant === scopeRoot
-      ? normalized
-      : canonMounts.find((mount) => mount.from === grant)!.to + normalized.slice(grant.length)
-    // the mapped path must still be inside the grant after symlinks resolve
-    const canonGrant = grant === scopeRoot ? canonScopeRoot : canonMounts.find((mount) => mount.from === grant)!.canonTo
-    if (!under(canonGrant, canonicalize(mapped))) return null
-    return mapped
+    if (under(scopeRoot, normalized)) {
+      if (!under(canonScopeRoot, canonicalize(normalized))) return null
+      return normalized
+    }
+    for (let i = 0; i < canonMounts.length; i++) {
+      const mount = canonMounts[i]
+      if (under(mount.from, normalized)) {
+        const mapped = mount.to + normalized.slice(mount.from.length)
+        if (!under(mount.canonTo, canonicalize(mapped))) return null
+        return mapped
+      }
+    }
+    return null
   }
 
   function need(path: string): string {
@@ -133,7 +135,32 @@ export function scopeVfs(vfs: Vfs, dir: string, mounts?: Record<string, string>,
 
   const scopePrefix = scopeRoot === '/' ? '/' : `${scopeRoot}/`
 
+  function listSubtreeFiles(backingRoot: string): string[] {
+    if (vfs.listFilesUnder !== undefined) return vfs.listFilesUnder(backingRoot)
+    // Fallback for backing VFSes without listFilesUnder (e.g., DiskVfs): walk only backingRoot
+    if (!vfs.exists(backingRoot)) return []
+    if (vfs.isFile(backingRoot)) return [backingRoot]
+    const out: string[] = []
+    const walk = (dir: string) => {
+      let names: string[]
+      try {
+        names = vfs.readDir(dir)
+      } catch {
+        return
+      }
+      const base = dir === '/' ? '' : dir
+      for (const name of names) {
+        const child = `${base}/${name}`
+        if (vfs.isDir(child)) walk(child)
+        else if (vfs.isFile(child)) out.push(child)
+      }
+    }
+    walk(backingRoot)
+    return out
+  }
+
   return {
+    ...(vfs.revision !== undefined ? { revision: () => vfs.revision!() } : {}),
     exists(path) {
       const real = resolve(path)
       return real === null ? false : vfs.exists(real)
@@ -183,25 +210,44 @@ export function scopeVfs(vfs: Vfs, dir: string, mounts?: Record<string, string>,
       vfs.rename(need(from), need(to))
     },
     listAllFiles() {
-      // underlying order is sorted; mapping preserves it (deduped: a
-      // backing path can surface only under one scoped name)
-      // mounts ARE included: git discovery, python payloads and skill
-      // registries all enumerate through here, and mounts are granted
+      // Enumerate ONLY the scope root + granted mounts — never scan sibling threads!
       const seen = new Set<string>()
       const out: string[] = []
-      for (const backing of vfs.listAllFiles()) {
+      const roots = [scopeRoot, ...mountList.map((m) => m.to)]
+      for (const backingRoot of roots) {
+        for (const backing of listSubtreeFiles(backingRoot)) {
+          const scoped = scopedEvent(backing)
+          if (scoped === null || seen.has(scoped)) continue
+          seen.add(scoped)
+          out.push(scoped)
+        }
+      }
+      if (roots.length > 1) out.sort()
+      return out
+    },
+    listFilesUnder(prefix) {
+      const real = resolve(prefix)
+      if (real === null) return []
+      const out: string[] = []
+      for (const backing of listSubtreeFiles(real)) {
         const scoped = scopedEvent(backing)
-        if (scoped === null || seen.has(scoped)) continue
-        seen.add(scoped)
-        out.push(scoped)
+        if (scoped !== null) out.push(scoped)
       }
       return out
     },
     snapshot() {
+      // Read ONLY files under scopeRoot — never snapshot the entire multi-thread workspace!
       const out: VfsFileMap = {}
-      for (const [key, value] of Object.entries(vfs.snapshot())) {
-        const normalized = vfsPath.normalize(key)
-        if (normalized.startsWith(scopePrefix)) out[normalized.slice(scopePrefix.length)] = value
+      const backingFiles = listSubtreeFiles(scopeRoot)
+      for (const backing of backingFiles) {
+        if (!backing.startsWith(scopePrefix)) continue
+        const text = vfs.read(backing)
+        if (text !== null) {
+          out[backing.slice(scopePrefix.length)] = text
+        } else {
+          const bytes = vfs.readBytes(backing)
+          if (bytes !== null) out[backing.slice(scopePrefix.length)] = bytes
+        }
       }
       return out
     },
