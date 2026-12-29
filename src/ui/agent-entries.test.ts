@@ -17,8 +17,11 @@ describe('splitHtmlBlocks', () => {
     expect(parts).toEqual([{ kind: 'html', text: '<script>const s = \\`\\`\\`;</script>' }])
   })
 
-  it('case-insensitive fence and unmatched fence stay safe', () => {
+  it('case-insensitive fence, svg fences, and unmatched fence stay safe', () => {
     expect(splitHtmlBlocks('```HTML\n<p>x</p>')[0].kind).toBe('html')
+    const svgParts = splitHtmlBlocks('Here is Meowl:\n```svg\n<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="40"/></svg>\n```')
+    expect(svgParts.map((p) => p.kind)).toEqual(['md', 'html'])
+    expect(svgParts[1].text).toContain('<svg viewBox="0 0 100 100">')
     expect(splitHtmlBlocks('plain text, no fences')).toEqual([{ kind: 'md', text: 'plain text, no fences' }])
   })
 })

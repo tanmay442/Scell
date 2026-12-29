@@ -224,6 +224,64 @@ async function fetchWithRetry(url: string, init: RequestInit, attempts = 4): Pro
 
 const META_URL = 'https://api.meta.ai/v1/responses'
 
+/**
+ * Activity-aware stream guard:
+ * - Resets the idle timer on every chunk received (`touch()`), so an actively
+ *   streaming model generating a large SVG, HTML visual, or long code file is
+ *   never killed at 120s while tokens are still flowing.
+ * - Still aborts if the stream goes completely silent for `idleMs`, exceeds
+ *   the overall `maxTotalMs` ceiling, or the user clicks Stop (`userSignal`).
+ */
+interface StreamGuard {
+  signal: AbortSignal
+  touch(): void
+  dispose(): void
+}
+
+export function createStreamGuard(idleMs = 120_000, maxTotalMs = 600_000, userSignal?: AbortSignal): StreamGuard {
+  const controller = new AbortController()
+  let idleTimer: ReturnType<typeof setTimeout> | null = null
+  let totalTimer: ReturnType<typeof setTimeout> | null = null
+  let disposed = false
+
+  const abortWith = (reason: string) => {
+    if (!disposed && !controller.signal.aborted) {
+      controller.abort(new Error(reason))
+    }
+  }
+  const resetIdle = () => {
+    if (disposed) return
+    if (idleTimer !== null) clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => abortWith(`stream stalled (no data for ${Math.round(idleMs / 1000)}s)`), idleMs)
+  }
+  const onUserAbort = () => {
+    if (!disposed && !controller.signal.aborted) {
+      controller.abort(userSignal?.reason ?? new Error('stopped by user'))
+    }
+  }
+
+  if (userSignal?.aborted) {
+    onUserAbort()
+  } else {
+    userSignal?.addEventListener('abort', onUserAbort, { once: true })
+    resetIdle()
+    totalTimer = setTimeout(() => abortWith(`request exceeded ${Math.round(maxTotalMs / 1000)}s ceiling`), maxTotalMs)
+  }
+
+  return {
+    signal: controller.signal,
+    touch: resetIdle,
+    dispose() {
+      disposed = true
+      if (idleTimer !== null) clearTimeout(idleTimer)
+      if (totalTimer !== null) clearTimeout(totalTimer)
+      idleTimer = null
+      totalTimer = null
+      userSignal?.removeEventListener('abort', onUserAbort)
+    },
+  }
+}
+
 /** Combine the per-call timeout with the user's stop signal. */
 function mergedSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
   const timeout = AbortSignal.timeout(timeoutMs)
@@ -311,6 +369,7 @@ async function readMetaStream(
   response: Response,
   onProgress: (line: string) => void,
   maxChars = META_STREAM_MAX,
+  onActivity?: () => void,
 ): Promise<{ deltas: string[]; final: unknown | null; truncated: boolean }> {
   if (response.body === null || typeof (response.body as ReadableStream).getReader !== 'function') {
     const raw = await response.text()
@@ -376,6 +435,7 @@ async function readMetaStream(
   }
   while (!done) {
     const chunk = await reader.read()
+    onActivity?.()
     done = chunk.done
     buffer += decoder.decode(chunk.value, { stream: !done })
     let sep = /\r?\n\r?\n/.exec(buffer)
@@ -425,6 +485,7 @@ export async function callModel(
 async function readAnthropicStream(
   response: Response,
   onProgress: (line: string) => void,
+  onActivity?: () => void,
 ): Promise<ModelTurn> {
   const textParts: string[] = []
   const toolBlocks = new Map<number, { id: string; name: string; json: string }>()
@@ -495,6 +556,7 @@ async function readAnthropicStream(
     let buf = ''
     for (;;) {
       const { value, done } = await reader.read()
+      onActivity?.()
       if (value) buf += dec.decode(value, { stream: !done })
       let sep = buf.indexOf('\n\n')
       while (sep !== -1) {
@@ -571,56 +633,63 @@ async function callAnthropic(
 ): Promise<ModelTurn | { error: string }> {
   const wantStream = onProgress !== undefined
   const messages = withConversationCacheBreakpoint(coalesceAnthropicUsers(state.anthropicMessages))
-  const response = await fetchWithRetry('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    signal: mergedSignal(120_000, signal),
-    headers: {
-      'content-type': 'application/json',
-      'x-api-key': config.apiKey,
-      'anthropic-version': '2023-06-01',
-      'anthropic-beta': 'prompt-caching-2024-07-31',
-      'anthropic-dangerous-direct-browser-access': 'true',
-      ...(wantStream ? { accept: 'text/event-stream' } : {}),
-    },
-    body: JSON.stringify({
-      model: config.model,
-      max_tokens: config.maxOutputTokens ?? 8192,
-      system: [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }],
-      messages,
-      tools: toAnthropicTools(entries),
-      ...(wantStream ? { stream: true } : {}),
-    }),
-  })
-  if (!response.ok) {
-    return { error: `anthropic ${response.status}: ${redactSecrets((await response.text()).slice(0, 300))}` }
+  const guard = createStreamGuard(120_000, 600_000, signal)
+  try {
+    const response = await fetchWithRetry('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      signal: guard.signal,
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': config.apiKey,
+        'anthropic-version': '2023-06-01',
+        'anthropic-beta': 'prompt-caching-2024-07-31',
+        'anthropic-dangerous-direct-browser-access': 'true',
+        ...(wantStream ? { accept: 'text/event-stream' } : {}),
+      },
+      body: JSON.stringify({
+        model: config.model,
+        max_tokens: config.maxOutputTokens ?? 8192,
+        system: [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }],
+        messages,
+        tools: toAnthropicTools(entries),
+        ...(wantStream ? { stream: true } : {}),
+      }),
+    })
+    guard.touch()
+    if (!response.ok) {
+      return { error: `anthropic ${response.status}: ${redactSecrets((await response.text()).slice(0, 300))}` }
+    }
+    const ct = (response.headers.get('content-type') ?? '').toLowerCase()
+    if (wantStream && ct.includes('text/event-stream')) {
+      return await readAnthropicStream(response, onProgress, guard.touch)
+    }
+    const data = (await response.json()) as {
+      stop_reason?: string
+      usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number }
+      content: { type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }[]
+    }
+    const text = (data.content ?? []).filter((block) => block.type === 'text').map((block) => block.text ?? '').join('\n')
+    const calls = (data.content ?? [])
+      .filter((block) => block.type === 'tool_use')
+      .map((block) => ({ id: block.id ?? '', name: block.name ?? '', input: block.input ?? {} }))
+    const usage: TokenUsage | undefined = data.usage
+      ? {
+          inputTokens: data.usage.input_tokens ?? 0,
+          outputTokens: data.usage.output_tokens ?? 0,
+          cacheReadTokens: data.usage.cache_read_input_tokens,
+          cacheWriteTokens: data.usage.cache_creation_input_tokens,
+        }
+      : undefined
+    return { text, calls, truncated: data.stop_reason === 'max_tokens', usage }
+  } finally {
+    guard.dispose()
   }
-  const ct = (response.headers.get('content-type') ?? '').toLowerCase()
-  if (wantStream && ct.includes('text/event-stream')) {
-    return readAnthropicStream(response, onProgress)
-  }
-  const data = (await response.json()) as {
-    stop_reason?: string
-    usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number }
-    content: { type: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }[]
-  }
-  const text = (data.content ?? []).filter((block) => block.type === 'text').map((block) => block.text ?? '').join('\n')
-  const calls = (data.content ?? [])
-    .filter((block) => block.type === 'tool_use')
-    .map((block) => ({ id: block.id ?? '', name: block.name ?? '', input: block.input ?? {} }))
-  const usage: TokenUsage | undefined = data.usage
-    ? {
-        inputTokens: data.usage.input_tokens ?? 0,
-        outputTokens: data.usage.output_tokens ?? 0,
-        cacheReadTokens: data.usage.cache_read_input_tokens,
-        cacheWriteTokens: data.usage.cache_creation_input_tokens,
-      }
-    : undefined
-  return { text, calls, truncated: data.stop_reason === 'max_tokens', usage }
 }
 
 async function readOpenAIStream(
   response: Response,
   onProgress: (line: string) => void,
+  onActivity?: () => void,
 ): Promise<ModelTurn> {
   const textParts: string[] = []
   const toolAcc = new Map<number, { id: string; name: string; args: string }>()
@@ -694,6 +763,7 @@ async function readOpenAIStream(
     let buf = ''
     for (;;) {
       const { value, done } = await reader.read()
+      onActivity?.()
       if (value) buf += dec.decode(value, { stream: !done })
       let nl = buf.indexOf('\n')
       while (nl !== -1) {
@@ -736,50 +806,56 @@ async function callOpenAI(
     return { error: 'compat provider needs "baseURL" in ~/.cell/agent.json (e.g. https://api.x.ai/v1)' }
   }
   const wantStream = onProgress !== undefined
-  const response = await fetchWithRetry(url, {
-    method: 'POST',
-    signal: mergedSignal(120_000, signal),
-    headers: {
-      'content-type': 'application/json',
-      authorization: `Bearer ${config.apiKey}`,
-      ...(wantStream ? { accept: 'text/event-stream' } : {}),
-    },
-    body: JSON.stringify({
-      model: config.model,
-      messages: [{ role: 'system', content: systemPrompt }, ...state.openaiMessages],
-      tools: toOpenAITools(entries),
-      ...(wantStream ? { stream: true, ...(config.provider === 'openai' ? { stream_options: { include_usage: true } } : {}) } : {}),
-    }),
-  })
-  if (!response.ok) {
-    return { error: `${config.provider} ${response.status}: ${redactSecrets((await response.text()).slice(0, 300))}` }
-  }
-  const ct = (response.headers.get('content-type') ?? '').toLowerCase()
-  if (wantStream && ct.includes('text/event-stream')) {
-    return readOpenAIStream(response, onProgress)
-  }
-  const data = (await response.json()) as {
-    usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } }
-    choices: { finish_reason?: string; message: { content?: string | null; tool_calls?: { id: string; function: { name: string; arguments: string } }[] } }[]
-  }
-  const message = data.choices[0]?.message
-  const calls = (message?.tool_calls ?? []).map((call) => {
-    let input: Record<string, unknown> = {}
-    try {
-      input = JSON.parse(call.function.arguments) as Record<string, unknown>
-    } catch {
-      input = {}
+  const guard = createStreamGuard(120_000, 600_000, signal)
+  try {
+    const response = await fetchWithRetry(url, {
+      method: 'POST',
+      signal: guard.signal,
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${config.apiKey}`,
+        ...(wantStream ? { accept: 'text/event-stream' } : {}),
+      },
+      body: JSON.stringify({
+        model: config.model,
+        messages: [{ role: 'system', content: systemPrompt }, ...state.openaiMessages],
+        tools: toOpenAITools(entries),
+        ...(wantStream ? { stream: true, ...(config.provider === 'openai' ? { stream_options: { include_usage: true } } : {}) } : {}),
+      }),
+    })
+    guard.touch()
+    if (!response.ok) {
+      return { error: `${config.provider} ${response.status}: ${redactSecrets((await response.text()).slice(0, 300))}` }
     }
-    return { id: call.id, name: call.function.name, input }
-  })
-  const usage: TokenUsage | undefined = data.usage
-    ? {
-        inputTokens: data.usage.prompt_tokens ?? 0,
-        outputTokens: data.usage.completion_tokens ?? 0,
-        cacheReadTokens: data.usage.prompt_tokens_details?.cached_tokens,
+    const ct = (response.headers.get('content-type') ?? '').toLowerCase()
+    if (wantStream && ct.includes('text/event-stream')) {
+      return await readOpenAIStream(response, onProgress, guard.touch)
+    }
+    const data = (await response.json()) as {
+      usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } }
+      choices: { finish_reason?: string; message: { content?: string | null; tool_calls?: { id: string; function: { name: string; arguments: string } }[] } }[]
+    }
+    const message = data.choices[0]?.message
+    const calls = (message?.tool_calls ?? []).map((call) => {
+      let input: Record<string, unknown> = {}
+      try {
+        input = JSON.parse(call.function.arguments) as Record<string, unknown>
+      } catch {
+        input = {}
       }
-    : undefined
-  return { text: message?.content ?? '', calls, truncated: data.choices[0]?.finish_reason === 'length', usage }
+      return { id: call.id, name: call.function.name, input }
+    })
+    const usage: TokenUsage | undefined = data.usage
+      ? {
+          inputTokens: data.usage.prompt_tokens ?? 0,
+          outputTokens: data.usage.completion_tokens ?? 0,
+          cacheReadTokens: data.usage.prompt_tokens_details?.cached_tokens,
+        }
+      : undefined
+    return { text: message?.content ?? '', calls, truncated: data.choices[0]?.finish_reason === 'length', usage }
+  } finally {
+    guard.dispose()
+  }
 }
 
 /** Native Google Gemini v1beta transport (supports streaming SSE + tool calling + vision). */
@@ -797,104 +873,111 @@ async function callGemini(
     ? `${base}/models/${encodeURIComponent(config.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(config.apiKey)}`
     : `${base}/models/${encodeURIComponent(config.model)}:generateContent?key=${encodeURIComponent(config.apiKey)}`
   const tools = toGeminiTools(entries)
-  const response = await fetchWithRetry(endpoint, {
-    method: 'POST',
-    signal: mergedSignal(120_000, signal),
-    headers: {
-      'content-type': 'application/json',
-      ...(wantStream ? { accept: 'text/event-stream' } : {}),
-    },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: systemPrompt }] },
-      contents: state.geminiContents,
-      ...(tools ? { tools } : {}),
-      generationConfig: {
-        maxOutputTokens: config.maxOutputTokens ?? 8192,
+  const guard = createStreamGuard(120_000, 600_000, signal)
+  try {
+    const response = await fetchWithRetry(endpoint, {
+      method: 'POST',
+      signal: guard.signal,
+      headers: {
+        'content-type': 'application/json',
+        ...(wantStream ? { accept: 'text/event-stream' } : {}),
       },
-    }),
-  })
-  if (!response.ok) {
-    return { error: `gemini ${response.status}: ${redactSecrets((await response.text()).slice(0, 300))}` }
-  }
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: state.geminiContents,
+        ...(tools ? { tools } : {}),
+        generationConfig: {
+          maxOutputTokens: config.maxOutputTokens ?? 8192,
+        },
+      }),
+    })
+    guard.touch()
+    if (!response.ok) {
+      return { error: `gemini ${response.status}: ${redactSecrets((await response.text()).slice(0, 300))}` }
+    }
 
-  type GeminiChunk = {
-    candidates?: Array<{
-      finishReason?: string
-      content?: { parts?: Array<{ text?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }> }
-    }>
-    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; cachedContentTokenCount?: number }
-  }
+    type GeminiChunk = {
+      candidates?: Array<{
+        finishReason?: string
+        content?: { parts?: Array<{ text?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }> }
+      }>
+      usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; cachedContentTokenCount?: number }
+    }
 
-  const textParts: string[] = []
-  const calls: ToolCall[] = []
-  let truncated = false
-  let usage: TokenUsage | undefined
-  let callSeq = 0
+    const textParts: string[] = []
+    const calls: ToolCall[] = []
+    let truncated = false
+    let usage: TokenUsage | undefined
+    let callSeq = 0
 
-  const consumeChunk = (data: GeminiChunk, emitDelta: boolean) => {
-    if (data.usageMetadata) {
-      usage = {
-        inputTokens: data.usageMetadata.promptTokenCount ?? 0,
-        outputTokens: data.usageMetadata.candidatesTokenCount ?? 0,
-        cacheReadTokens: data.usageMetadata.cachedContentTokenCount,
+    const consumeChunk = (data: GeminiChunk, emitDelta: boolean) => {
+      if (data.usageMetadata) {
+        usage = {
+          inputTokens: data.usageMetadata.promptTokenCount ?? 0,
+          outputTokens: data.usageMetadata.candidatesTokenCount ?? 0,
+          cacheReadTokens: data.usageMetadata.cachedContentTokenCount,
+        }
+      }
+      const cand = data.candidates?.[0]
+      if (!cand) return
+      if (cand.finishReason === 'MAX_TOKENS') truncated = true
+      for (const part of cand.content?.parts ?? []) {
+        if (typeof part.text === 'string' && part.text.length > 0) {
+          textParts.push(part.text)
+          if (emitDelta && onProgress) onProgress(part.text)
+        }
+        if (part.functionCall && part.functionCall.name) {
+          calls.push({
+            id: `gemini_call_${++callSeq}`,
+            name: part.functionCall.name,
+            input: (part.functionCall.args && typeof part.functionCall.args === 'object' ? part.functionCall.args : {}) as Record<string, unknown>,
+          })
+        }
       }
     }
-    const cand = data.candidates?.[0]
-    if (!cand) return
-    if (cand.finishReason === 'MAX_TOKENS') truncated = true
-    for (const part of cand.content?.parts ?? []) {
-      if (typeof part.text === 'string' && part.text.length > 0) {
-        textParts.push(part.text)
-        if (emitDelta && onProgress) onProgress(part.text)
-      }
-      if (part.functionCall && part.functionCall.name) {
-        calls.push({
-          id: `gemini_call_${++callSeq}`,
-          name: part.functionCall.name,
-          input: (part.functionCall.args && typeof part.functionCall.args === 'object' ? part.functionCall.args : {}) as Record<string, unknown>,
-        })
-      }
-    }
-  }
 
-  const ct = (response.headers.get('content-type') ?? '').toLowerCase()
-  if (wantStream && ct.includes('text/event-stream')) {
-    const reader = response.body?.getReader()
-    const parseLine = (line: string) => {
-      if (!line.startsWith('data:')) return
-      const payload = line.slice(5).trim()
-      if (!payload || payload === '[DONE]') return
-      try {
-        consumeChunk(JSON.parse(payload) as GeminiChunk, true)
-      } catch {
-        // ignore malformed chunk
+    const ct = (response.headers.get('content-type') ?? '').toLowerCase()
+    if (wantStream && ct.includes('text/event-stream')) {
+      const reader = response.body?.getReader()
+      const parseLine = (line: string) => {
+        if (!line.startsWith('data:')) return
+        const payload = line.slice(5).trim()
+        if (!payload || payload === '[DONE]') return
+        try {
+          consumeChunk(JSON.parse(payload) as GeminiChunk, true)
+        } catch {
+          // ignore malformed chunk
+        }
       }
-    }
-    if (!reader) {
-      for (const line of (await response.text()).split(/\r?\n/)) parseLine(line)
+      if (!reader) {
+        for (const line of (await response.text()).split(/\r?\n/)) parseLine(line)
+      } else {
+        const dec = new TextDecoder()
+        let buf = ''
+        for (;;) {
+          const { value, done } = await reader.read()
+          guard.touch()
+          if (value) buf += dec.decode(value, { stream: !done })
+          let nl = buf.indexOf('\n')
+          while (nl !== -1) {
+            parseLine(buf.slice(0, nl))
+            buf = buf.slice(nl + 1)
+            nl = buf.indexOf('\n')
+          }
+          if (done) {
+            if (buf.trim()) parseLine(buf)
+            break
+          }
+        }
+      }
     } else {
-      const dec = new TextDecoder()
-      let buf = ''
-      for (;;) {
-        const { value, done } = await reader.read()
-        if (value) buf += dec.decode(value, { stream: !done })
-        let nl = buf.indexOf('\n')
-        while (nl !== -1) {
-          parseLine(buf.slice(0, nl))
-          buf = buf.slice(nl + 1)
-          nl = buf.indexOf('\n')
-        }
-        if (done) {
-          if (buf.trim()) parseLine(buf)
-          break
-        }
-      }
+      consumeChunk((await response.json()) as GeminiChunk, false)
     }
-  } else {
-    consumeChunk((await response.json()) as GeminiChunk, false)
-  }
 
-  return { text: textParts.join(''), calls, truncated, usage }
+    return { text: textParts.join(''), calls, truncated, usage }
+  } finally {
+    guard.dispose()
+  }
 }
 
 async function callMeta(
@@ -982,22 +1065,28 @@ async function callMetaStream(
           max_output_tokens: maxOutput,
           ...reasoning,
         }
-  const response = await fetchWithRetry(META_URL, {
-    method: 'POST',
-    signal: mergedSignal(180_000, signal),
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}`, accept: 'text/event-stream' },
-    body: JSON.stringify(requestBody),
-  })
-  if (!response.ok) {
-    const reanchored = await tryMetaReanchorStream(response, config, state, tools, systemPrompt, maxOutput, history, onProgress)
-    if (reanchored !== null) return reanchored
-    return { error: `meta ${response.status}: ${redactSecrets((await response.text()).slice(0, 300))}` }
+  const guard = createStreamGuard(120_000, 600_000, signal)
+  try {
+    const response = await fetchWithRetry(META_URL, {
+      method: 'POST',
+      signal: guard.signal,
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}`, accept: 'text/event-stream' },
+      body: JSON.stringify(requestBody),
+    })
+    guard.touch()
+    if (!response.ok) {
+      const reanchored = await tryMetaReanchorStream(response, config, state, tools, systemPrompt, maxOutput, history, onProgress)
+      if (reanchored !== null) return reanchored
+      return { error: `meta ${response.status}: ${redactSecrets((await response.text()).slice(0, 300))}` }
+    }
+    const { final } = await readMetaStream(response, onProgress, META_STREAM_MAX, guard.touch)
+    if (final === null) return { error: 'meta: stream ended without response.completed' }
+    const parsed = parseMetaResponse(final as Parameters<typeof parseMetaResponse>[0])
+    if (parsed.responseId) state.metaResponseId = parsed.responseId
+    return parsed
+  } finally {
+    guard.dispose()
   }
-  const { final } = await readMetaStream(response, onProgress)
-  if (final === null) return { error: 'meta: stream ended without response.completed' }
-  const parsed = parseMetaResponse(final as Parameters<typeof parseMetaResponse>[0])
-  if (parsed.responseId) state.metaResponseId = parsed.responseId
-  return parsed
 }
 
 /**

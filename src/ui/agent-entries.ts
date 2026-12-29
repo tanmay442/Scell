@@ -55,7 +55,7 @@ export function splitHtmlBlocks(text: string): { kind: 'md' | 'html'; text: stri
     md = []
   }
   for (const line of lines) {
-    if (html === null && /^```html\s*$/i.test(line.trim())) {
+    if (html === null && /^```(?:html|svg)\s*$/i.test(line.trim())) {
       flushMd()
       html = []
       continue

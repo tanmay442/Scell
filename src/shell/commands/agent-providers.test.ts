@@ -244,3 +244,37 @@ describe('vision attachments', () => {
     expect(meta.some((part) => part['type'] === 'input_image')).toBe(true)
   })
 })
+
+describe('createStreamGuard (activity-aware stream timeout)', () => {
+  it('stays alive past idleMs while touch() is called, and aborts when truly stalled', async () => {
+    const { createStreamGuard } = await import('./agent-providers')
+    const guard = createStreamGuard(60, 500)
+    try {
+      // Touch 3 times at 35ms intervals -> 105ms > 60ms idleMs, must NOT abort
+      for (let i = 0; i < 3; i++) {
+        await new Promise((r) => setTimeout(r, 35))
+        expect(guard.signal.aborted).toBe(false)
+        guard.touch()
+      }
+      // Now go silent past 60ms -> must abort cleanly
+      await new Promise((r) => setTimeout(r, 95))
+      expect(guard.signal.aborted).toBe(true)
+      expect(String(guard.signal.reason)).toContain('stream stalled')
+    } finally {
+      guard.dispose()
+    }
+  })
+
+  it('aborts immediately when user stop signal fires', async () => {
+    const { createStreamGuard } = await import('./agent-providers')
+    const user = new AbortController()
+    const guard = createStreamGuard(5_000, 10_000, user.signal)
+    try {
+      expect(guard.signal.aborted).toBe(false)
+      user.abort(new Error('stopped by user'))
+      expect(guard.signal.aborted).toBe(true)
+    } finally {
+      guard.dispose()
+    }
+  })
+})
