@@ -98,5 +98,9 @@ export function wrapProtectedVfs(raw: Vfs): Vfs {
   // marker so VfsBackedFs can find the raw Vfs (sidecar persistence)
   // and know this shell is protected, without call-site plumbing
   ;(wrapped as unknown as { __cellRawVfs: Vfs }).__cellRawVfs = raw
+  const ancestors = (raw as unknown as { __cellScopeAncestors?: Set<string> }).__cellScopeAncestors
+  if (ancestors !== undefined) {
+    ;(wrapped as unknown as { __cellScopeAncestors?: Set<string> }).__cellScopeAncestors = ancestors
+  }
   return wrapped
 }

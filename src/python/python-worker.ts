@@ -1,5 +1,58 @@
 /// <reference lib="webworker" />
 import { runPython, type PythonPayload } from './runner'
+import { resolveBrowserRelayUrl } from '../shell/commands/net-fetch'
+
+/**
+ * Route cross-origin public HTTP(S) calls made by Python (`requests`, `urllib`,
+ * `httpx` via Emscripten's XHR/fetch bridge) through the same-origin SSRF-safe
+ * egress relay (`/__proxy/fetch`) so public URLs don't fail browser CORS.
+ */
+function installPythonNetworkRelay(): void {
+  const origFetch = self.fetch.bind(self)
+  self.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    const relayUrl = resolveBrowserRelayUrl(rawUrl)
+    if (relayUrl !== null) {
+      if (input instanceof Request) {
+        return origFetch(new Request(relayUrl, input), init)
+      }
+      return origFetch(relayUrl, init)
+    }
+    return origFetch(input, init)
+  }) as typeof self.fetch
+
+  if (typeof self.XMLHttpRequest !== 'undefined') {
+    const relayedXhrs = new WeakSet<XMLHttpRequest>()
+    const origOpen = self.XMLHttpRequest.prototype.open
+    const origSetHeader = self.XMLHttpRequest.prototype.setRequestHeader
+    self.XMLHttpRequest.prototype.open = function (
+      method: string,
+      url: string | URL,
+      async?: boolean,
+      username?: string | null,
+      password?: string | null,
+    ): void {
+      const rawUrl = typeof url === 'string' ? url : url.toString()
+      const relayUrl = resolveBrowserRelayUrl(rawUrl)
+      if (relayUrl !== null) relayedXhrs.add(this)
+      return origOpen.call(this, method, relayUrl ?? rawUrl, async ?? true, username ?? null, password ?? null)
+    }
+    self.XMLHttpRequest.prototype.setRequestHeader = function (name: string, value: string): void {
+      const lower = name.toLowerCase()
+      if (relayedXhrs.has(this)) {
+        if (lower === 'user-agent') return origSetHeader.call(this, 'x-forward-user-agent', value)
+        if (lower === 'referer') return origSetHeader.call(this, 'x-forward-referer', value)
+      }
+      // Drop browser-forbidden headers silently instead of throwing DOMException
+      if (lower === 'user-agent' || lower === 'referer' || lower === 'host' || lower === 'connection' || lower === 'content-length') {
+        return
+      }
+      return origSetHeader.call(this, name, value)
+    }
+  }
+}
+
+installPythonNetworkRelay()
 
 /**
  * The python runtime worker: loads Pyodide once (core from /vendor/pyodide,

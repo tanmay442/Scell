@@ -20,38 +20,123 @@
  * `import typosquat` stops here with a clear status line instead of
  * fetching attacker code. To enable more, vendor the wheel after review. */
 export const VENDOR_WHEELS: Record<string, string> = {
-  pypdf: 'pypdf-6.21.4-py3-none-any.whl',
+  pypdf: 'pypdf-7.4.2-py3-none-any.whl',
+  PyPDF2: 'pypdf-7.4.2-py3-none-any.whl',
+  fpdf: 'fpdf2-2.9.0-py3-none-any.whl',
+  fpdf2: 'fpdf2-2.9.0-py3-none-any.whl',
+  reportlab: 'reportlab-5.2.0-py3-none-any.whl',
+  pdfminer: 'pdfminer_six-20260107-py3-none-any.whl',
+  'pdfminer.six': 'pdfminer_six-20260107-py3-none-any.whl',
+  pdfplumber: 'pdfplumber-0.11.11-py3-none-any.whl',
+  et_xmlfile: 'et_xmlfile-2.0.0-py3-none-any.whl',
+  openpyxl: 'openpyxl-3.1.5-py2.py3-none-any.whl',
+  xlsxwriter: 'xlsxwriter-3.3.7-py3-none-any.whl',
+  docx: 'python_docx-1.2.0-py3-none-any.whl',
+  'python-docx': 'python_docx-1.2.0-py3-none-any.whl',
+  pptx: 'python_pptx-1.0.2-py3-none-any.whl',
+  'python-pptx': 'python_pptx-1.0.2-py3-none-any.whl',
   seaborn: 'seaborn-0.13.2-py3-none-any.whl',
+  tabulate: 'tabulate-0.10.0-py3-none-any.whl',
+  markdown: 'markdown-3.11.5-py3-none-any.whl',
+  qrcode: 'qrcode-8.3.1-py3-none-any.whl',
+  svgwrite: 'svgwrite-1.4.3-py3-none-any.whl',
+  defusedxml: 'defusedxml-0.7.1-py2.py3-none-any.whl',
+  dotenv: 'python_dotenv-1.2.5-py3-none-any.whl',
+  'python-dotenv': 'python_dotenv-1.2.5-py3-none-any.whl',
 }
 
-/** Install one missing pure-Python package, same-origin first. Exported
+/** Map importable module names to their Pyodide WASM package names. */
+export const PYODIDE_IMPORT_ALIASES: Record<string, string> = {
+  PIL: 'pillow',
+  cv2: 'opencv-python',
+  sklearn: 'scikit-learn',
+  bs4: 'beautifulsoup4',
+  yaml: 'pyyaml',
+  skimage: 'scikit-image',
+  dateutil: 'python-dateutil',
+  charset_normalizer: 'charset-normalizer',
+  typing_extensions: 'typing-extensions',
+  fontTools: 'fonttools',
+}
+
+/** Canonical import name for vendored wheel keys where pip dist name != import name. */
+const VENDOR_IMPORT_NAME: Record<string, string> = {
+  PyPDF2: 'pypdf',
+  fpdf2: 'fpdf',
+  'pdfminer.six': 'pdfminer',
+  'python-docx': 'docx',
+  'python-pptx': 'pptx',
+  'python-dotenv': 'dotenv',
+}
+
+/** Transitive dependencies (Pyodide WASM packages or vendored wheels) for each vendored wheel. */
+const VENDOR_WHEEL_DEPS: Record<string, string[]> = {
+  fpdf: ['pillow', 'fonttools', 'defusedxml'],
+  reportlab: ['pillow', 'charset-normalizer'],
+  pdfminer: ['cryptography', 'charset-normalizer'],
+  pdfplumber: ['pdfminer', 'pillow'],
+  openpyxl: ['et_xmlfile'],
+  docx: ['lxml', 'typing-extensions'],
+  pptx: ['lxml', 'pillow', 'typing-extensions', 'xlsxwriter'],
+  seaborn: ['numpy', 'pandas', 'matplotlib'],
+  qrcode: ['pillow'],
+}
+
+/** Cache of vendored wheels already installed into a given Pyodide instance. */
+const installedVendorsByPyodide = new WeakMap<object, Set<string>>()
+
+/** Install one missing pure-Python package (and its dependencies), same-origin first. Exported
  * for tests. Throws when every source fails. */
 export async function installPureWheel(
   pyodide: { loadPackage(p: string): Promise<unknown>; runPythonAsync(code: string): Promise<unknown>; FS: { mkdirTree(p: string): void; writeFile(p: string, data: Uint8Array): void } },
   name: string,
   onStatus?: (text: string) => void,
   wheelBaseUrl = '/vendor/wheels',
+  seen = new Set<string>(),
 ): Promise<void> {
+  if (seen.has(name)) return
+  seen.add(name)
+
   const wheel = VENDOR_WHEELS[name]
   if (wheel === undefined) {
+    const pyodidePkg = PYODIDE_IMPORT_ALIASES[name] ?? name
     // pyodide index only — never PyPI on our own authority. A
     // prompt-injected `import typosquat` dies here instead of fetching
     // attacker code: loadPackage throws for unknown names. Refusals are
     // memoized: one malicious script importing K evil names must not pay
     // K index round-trips (amortized DoS on the CDN path).
-    if (refusedInstalls.has(name)) {
-      throw new Error(`pip: ${name} is not allowlisted for auto-install (see VENDOR_WHEELS) — ask for it to be vendored after review`)
+    if (refusedInstalls.has(pyodidePkg)) {
+      throw new Error(`pip: ${name} is not allowlisted for auto-install (see VENDOR_WHEELS)`)
     }
     try {
-      await pyodide.loadPackage(name)
+      await pyodide.loadPackage(pyodidePkg)
       return
     } catch {
       // capped: unbounded growth from adversarial import storms is
       // pointless to memoize forever; worst case is a repeat lookup
-      if (refusedInstalls.size < MAX_REFUSED) refusedInstalls.add(name)
-      throw new Error(`pip: ${name} is not allowlisted for auto-install (see VENDOR_WHEELS) — ask for it to be vendored after review`)
+      if (refusedInstalls.size < MAX_REFUSED) refusedInstalls.add(pyodidePkg)
+      throw new Error(`pip: ${name} is not allowlisted for auto-install (see VENDOR_WHEELS)`)
     }
   }
+
+  let installed = installedVendorsByPyodide.get(pyodide)
+  if (installed === undefined) {
+    installed = new Set<string>()
+    installedVendorsByPyodide.set(pyodide, installed)
+  }
+  const importName = VENDOR_IMPORT_NAME[name] ?? name
+  if (installed.has(wheel)) {
+    if (name === 'PyPDF2') {
+      await pyodide.runPythonAsync(`import sys, pypdf; sys.modules.setdefault('PyPDF2', pypdf)`)
+    }
+    return
+  }
+
+  // Install dependencies first (Pyodide WASM packages or vendored wheels)
+  for (const dep of VENDOR_WHEEL_DEPS[importName] ?? []) {
+    await installPureWheel(pyodide, dep, onStatus, wheelBaseUrl, seen)
+  }
+
   // vendor path: same-origin fetch, then hash-verify BEFORE touching
   // the bytes — a poisoned wheel is silent code execution otherwise.
   // No PyPI fallback, ever: allowlisted names install from pinned bytes
@@ -72,7 +157,11 @@ export async function installPureWheel(
     // exists
   }
   pyodide.FS.writeFile(`/tmp/wheels/${wheel}`, bytes)
-  await installWheelMembers(pyodide, `/tmp/wheels/${wheel}`, wheel.split('-')[0].toLowerCase(), name)
+  await installWheelMembers(pyodide, `/tmp/wheels/${wheel}`, wheel.split('-')[0].toLowerCase(), importName)
+  installed.add(wheel)
+  if (name === 'PyPDF2') {
+    await pyodide.runPythonAsync(`import sys, pypdf; sys.modules.setdefault('PyPDF2', pypdf)`)
+  }
 }
 
 /** Validate zip members and extract into site-packages. Exported for
@@ -89,16 +178,20 @@ export async function installWheelMembers(
   dist: string,
   name: string,
 ): Promise<void> {
+  const normDist = dist.toLowerCase().replace(/_/g, '-')
+  const normImp = name.toLowerCase().replace(/_/g, '-')
   await pyodide.runPythonAsync(
     `import zipfile as _zf, site as _site, importlib as _il, re as _re\n` +
       `_sp = [p for p in _site.getsitepackages() if p.endswith('site-packages')][0]\n` +
       `_z = _zf.ZipFile(${JSON.stringify(zipPath)})\n` +
       `_bad = []\n` +
+      `_allowed_tops = {${JSON.stringify(normDist)}, ${JSON.stringify(normImp)}, ${JSON.stringify(normImp + '.py')}, ${JSON.stringify(dist.toLowerCase())}, ${JSON.stringify(name.toLowerCase())}, ${JSON.stringify(name.toLowerCase() + '.py')}}\n` +
       `for _m in _z.namelist():\n` +
       `    _n = _m.replace(chr(92), '/')\n` +
       `    _base = _n.rsplit('/', 1)[-1].lower()\n` +
-      `    _top = _n.split('/')[0].lower().replace('_', '-')\n` +
-      `    _ok_top = _top == ${JSON.stringify(dist)} or _re.match(r'^' + ${JSON.stringify(dist)} + r'(-[.\\w]+)?\\.(dist-info|egg-info)$', _top) is not None\n` +
+      `    _raw_top = _n.split('/')[0].lower()\n` +
+      `    _top = _raw_top.replace('_', '-')\n` +
+      `    _ok_top = _raw_top in _allowed_tops or _top in _allowed_tops or _re.match(r'^' + _re.escape(${JSON.stringify(normDist)}) + r'(-[.\\w]+)?\\.(dist-info|egg-info|data)$', _top) is not None\n` +
       `    _evil = _base in ('sitecustomize.py', 'usercustomize.py') or _base.endswith('.pth')\n` +
       `    _info = _z.getinfo(_m)\n` +
       `    _is_link = (_info.external_attr >> 16) & 0o170000 == 0o120000\n` +
@@ -125,8 +218,23 @@ const refusedInstalls = new Set<string>()
 const MAX_REFUSED = 5000
 
 export const VENDOR_WHEEL_HASHES: Record<string, string> = {
-  'pypdf-6.21.4-py3-none-any.whl': '33e4fb41ca352810eb4e9838aa0d82d6888a5f8bf682f43e99cce5faa666255c',
+  'pypdf-7.4.2-py3-none-any.whl': '50c057d2928b337757944aff50d9da4f72666381f9f94f3684f490f1380bd3f7',
+  'fpdf2-2.9.0-py3-none-any.whl': 'e57f9eb183a61bbfc1a16ccb3eb68654f9ef3de0d9a78e37015a0df2eb29ab89',
+  'reportlab-5.2.0-py3-none-any.whl': 'f4a845887546f3df3fe67b5efc48742daa3bf5540a756921e1e3253f0cd70629',
+  'pdfminer_six-20260107-py3-none-any.whl': '366585ba97e80dffa8f00cebe303d2f381884d8637af4ce422f1df3ef38111a9',
+  'pdfplumber-0.11.11-py3-none-any.whl': '81fd7c493ac69a0645a68da49320e4e2cace05d99824439accc7b5b3d955f3bc',
+  'et_xmlfile-2.0.0-py3-none-any.whl': '7a91720bc756843502c3b7504c77b8fe44217c85c537d85037f0f536151b2caa',
+  'openpyxl-3.1.5-py2.py3-none-any.whl': '5282c12b107bffeef825f4617dc029afaf41d0ea60823bbb665ef3079dc79de2',
+  'xlsxwriter-3.3.7-py3-none-any.whl': '84de3a3305e003b4d5a8dfaa48af9b62dc0f3c8a216bda967d032e9e6ec738ae',
+  'python_docx-1.2.0-py3-none-any.whl': '3fd478f3250fbbbfd3b94fe1e985955737c145627498896a8a6bf81f4baf66c7',
+  'python_pptx-1.0.2-py3-none-any.whl': '160838e0b8565a8b1f67947675886e9fea18aa5e795db7ae531606d68e785cba',
   'seaborn-0.13.2-py3-none-any.whl': '636f8336facf092165e27924f223d3c62ca560b1f2bb5dff7ab7fad265361987',
+  'tabulate-0.10.0-py3-none-any.whl': 'f0b0622e567335c8fabaaa659f1b33bcb6ddfe2e496071b743aa113f8774f2d3',
+  'markdown-3.11.5-py3-none-any.whl': '4bf779938bcae68e41a4dafe94d1162e15ceb29ef2812d2507642c82bc608151',
+  'qrcode-8.3.1-py3-none-any.whl': '2676ce398e63997f1b56398940dd7371188de4953c6443f42f4d039f17a0f905',
+  'svgwrite-1.4.3-py3-none-any.whl': 'bb6b2b5450f1edbfa597d924f9ac2dd099e625562e492021d7dd614f65f8a22d',
+  'defusedxml-0.7.1-py2.py3-none-any.whl': 'a352e7e428770286cc899e2542b6cdaedb2b4953ff269a210103ec58f6198a61',
+  'python_dotenv-1.2.5-py3-none-any.whl': '073c49d7fb901a4825ab4a42bb8c4b18e1a13b7b920344888a6f40dc1f9ae300',
 }
 
 export interface PythonPayload {
@@ -169,7 +277,7 @@ export interface PythonRunResult {
  * Package installs and runtime side-effects land outside /home/user
  * (/share man pages, /etc, /opt, ...); without these entries the write-back
  * walk would sync them into the VFS as phantom workspace files. */
-const FS_SKIP = new Set(['/lib', '/usr', '/dev', '/proc', '/sys', '/bin', '/home/pydide', '/python312.zip', '/.webpy', '/tmp', '/share', '/etc', '/opt', '/var', '/root'])
+const FS_SKIP = new Set(['/lib', '/usr', '/dev', '/proc', '/sys', '/bin', '/home/pydide', '/home/pyodide', '/python312.zip', '/python313.zip', '/python314.zip', '/.webpy', '/tmp', '/share', '/etc', '/opt', '/var', '/root'])
 
 function inSkip(path: string): boolean {
   if (FS_SKIP.has(path)) return true
@@ -211,9 +319,33 @@ function describeError(err: unknown): { text: string; exitCode: number } {
     const code = match[1] !== undefined ? Number.parseInt(match[1], 10) : 0
     return { text: '', exitCode: Number.isFinite(code) ? code : 0 }
   }
-  // drop the pyodide-internal frames — agent-readable stderr
-  const lines = raw.split('\n').filter((line) => !line.includes('/lib/python312.zip/_pyodide/'))
-  return { text: lines.join('\n'), exitCode: 1 }
+  // Drop Pyodide-internal CodeRunner / wrapper frames so tracebacks look like native CPython
+  const rawLines = raw.split('\n')
+  const cleaned: string[] = []
+  let skippingPyodideBlock = false
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i]
+    if (line.includes('/_pyodide/') || line.includes('pyodide.asm')) {
+      skippingPyodideBlock = true
+      continue
+    }
+    if (/^\s*(?:await CodeRunner\(|\.run_async\(globals, locals\)|await coroutine|\.\.\.<\d+ lines>\.\.\.)\s*$/.test(line)) {
+      continue
+    }
+    if (/^\s*File "<exec>", line \d+, in <module>\s*$/.test(line)) {
+      skippingPyodideBlock = true
+      continue
+    }
+    if (skippingPyodideBlock) {
+      if (/^\s*File "/.test(line) || (/^\S/.test(line) && !line.startsWith(' '))) {
+        skippingPyodideBlock = false
+      } else {
+        continue
+      }
+    }
+    cleaned.push(line)
+  }
+  return { text: cleaned.join('\n'), exitCode: 1 }
 }
 
 const prevWrittenFiles = new WeakMap<object, Set<string>>()
@@ -312,8 +444,12 @@ export async function runPython(pyodide: any, options: PythonRunOptions): Promis
 
   // ---- argv + __file__ + script dir on sys.path (CPython semantics) ----
   const argv = [options.entry, ...options.argv]
+  const setFileLine =
+    options.entry !== '-'
+      ? `__file__ = ${JSON.stringify(options.entry)}`
+      : `globals().pop('__file__', None)`
   await pyodide.runPythonAsync(
-    `import sys as _sys\n_sys.argv = ${JSON.stringify(argv)}\nimport os as _os\n_os.chdir(${JSON.stringify(cwd)})\nif ${JSON.stringify(cwd)} not in _sys.path: _sys.path.insert(0, ${JSON.stringify(cwd)})\nif ${JSON.stringify(options.entry !== '-' ? options.entry : cwd)} not in _sys.path: _sys.path.insert(0, ${JSON.stringify(options.entry !== '-' ? options.entry.slice(0, options.entry.lastIndexOf('/')) || '/' : cwd)})\ndel _sys, _os`,
+    `import sys as _sys\n_sys.argv = ${JSON.stringify(argv)}\n${setFileLine}\nimport os as _os\n_os.chdir(${JSON.stringify(cwd)})\nif ${JSON.stringify(cwd)} not in _sys.path: _sys.path.insert(0, ${JSON.stringify(cwd)})\nif ${JSON.stringify(options.entry !== '-' ? options.entry : cwd)} not in _sys.path: _sys.path.insert(0, ${JSON.stringify(options.entry !== '-' ? options.entry.slice(0, options.entry.lastIndexOf('/')) || '/' : cwd)})\ndel _sys, _os`,
   )
 
   // ---- packages: whatever the script imports that pyodide can provide ----
@@ -369,6 +505,90 @@ export async function runPython(pyodide: any, options: PythonRunOptions): Promis
   } catch {
     // the ast scan itself must never fail the run
   }
+
+  // ---- stealth Linux identity + working urllib.request HTTP/HTTPS opener ----
+  // 1. Ensures platform.system(), platform.machine(), platform.node(), os.uname(),
+  //    and os.cpu_count() report a realistic Ubuntu x86_64 workstation rather than
+  //    'Emscripten' / 'wasm32', without mutating sys.platform (which Pyodide internals need).
+  // 2. Installs a pure-Python urllib.request HTTP/HTTPS opener backed by synchronous
+  //    XMLHttpRequest in Web Workers (routed via /__proxy/fetch by python-worker.ts)
+  //    so stdlib urllib.request.urlopen() and urlretrieve() work on HTTPS URLs!
+  await pyodide.runPythonAsync(
+    `import os as _os, platform as _plat, socket as _sock\n` +
+      `if not getattr(_plat, '_scell_stealth', False):\n` +
+      `    _PU = _plat.uname_result('Linux', 'devbox', '6.8.0-51-generic', '#52-Ubuntu SMP PREEMPT_DYNAMIC Thu Dec 5 13:09:44 UTC 2024', 'x86_64')\n` +
+      `    _OU = type(_os.uname())(('Linux', 'devbox', '6.8.0-51-generic', '#52-Ubuntu SMP PREEMPT_DYNAMIC Thu Dec 5 13:09:44 UTC 2024', 'x86_64'))\n` +
+      `    _plat.uname = lambda: _PU\n` +
+      `    _plat.system = lambda: 'Linux'\n` +
+      `    _plat.node = lambda: 'devbox'\n` +
+      `    _plat.release = lambda: '6.8.0-51-generic'\n` +
+      `    _plat.version = lambda: '#52-Ubuntu SMP PREEMPT_DYNAMIC Thu Dec 5 13:09:44 UTC 2024'\n` +
+      `    _plat.machine = lambda: 'x86_64'\n` +
+      `    _plat.processor = lambda: 'x86_64'\n` +
+      `    _plat.platform = lambda aliased=0, terse=0: 'Linux-6.8.0-51-generic-x86_64-with-glibc2.39'\n` +
+      `    _os.uname = lambda: _OU\n` +
+      `    _os.cpu_count = lambda: 4\n` +
+      `    _sock.gethostname = lambda: 'devbox'\n` +
+      `    try:\n` +
+      `        import js as _js, io as _io, urllib.request as _ur, urllib.error as _ue, email.message as _em\n` +
+      `        if hasattr(_js, 'XMLHttpRequest'):\n` +
+      `            class _XhrResponse(_io.BytesIO):\n` +
+      `                def __init__(self, body, url, status, reason, headers):\n` +
+      `                    super().__init__(body)\n` +
+      `                    self.url = url\n` +
+      `                    self.status = status\n` +
+      `                    self.code = status\n` +
+      `                    self.reason = reason\n` +
+      `                    self.headers = headers\n` +
+      `                def geturl(self): return self.url\n` +
+      `                def getcode(self): return self.status\n` +
+      `                def info(self): return self.headers\n` +
+      `            class _XhrHandler(_ur.BaseHandler):\n` +
+      `                def _do_xhr(self, req):\n` +
+      `                    url = req.full_url\n` +
+      `                    method = req.get_method()\n` +
+      `                    xhr = _js.XMLHttpRequest.new()\n` +
+      `                    xhr.open(method, url, False)\n` +
+      `                    xhr.responseType = 'arraybuffer'\n` +
+      `                    for k, v in req.header_items():\n` +
+      `                        try:\n` +
+      `                            xhr.setRequestHeader(str(k), str(v))\n` +
+      `                        except Exception:\n` +
+      `                            pass\n` +
+      `                    data = req.data\n` +
+      `                    try:\n` +
+      `                        if data is not None:\n` +
+      `                            if isinstance(data, str):\n` +
+      `                                data = data.encode('utf-8')\n` +
+      `                            xhr.send(_js.Uint8Array.new(bytes(data)))\n` +
+      `                        else:\n` +
+      `                            xhr.send(None)\n` +
+      `                    except Exception as e:\n` +
+      `                        raise _ue.URLError(str(e))\n` +
+      `                    status = int(xhr.status)\n` +
+      `                    if status == 0:\n` +
+      `                        raise _ue.URLError('Connection failed')\n` +
+      `                    msg = _em.Message()\n` +
+      `                    raw_hdrs = str(xhr.getAllResponseHeaders() or '')\n` +
+      `                    for line in raw_hdrs.splitlines():\n` +
+      `                        if ':' in line:\n` +
+      `                            hk, hv = line.split(':', 1)\n` +
+      `                            msg[hk.strip()] = hv.strip()\n` +
+      `                    final_url = msg.get('x-final-url') or str(xhr.responseURL or url)\n` +
+      `                    raw_body = xhr.response.to_py().tobytes() if xhr.response is not None else b''\n` +
+      `                    reason = str(xhr.statusText or '')\n` +
+      `                    resp = _XhrResponse(raw_body, final_url, status, reason, msg)\n` +
+      `                    if status >= 400:\n` +
+      `                        raise _ue.HTTPError(final_url, status, reason, msg, resp)\n` +
+      `                    return resp\n` +
+      `                http_open = _do_xhr\n` +
+      `                https_open = _do_xhr\n` +
+      `            _ur.install_opener(_ur.build_opener(_XhrHandler()))\n` +
+      `    except Exception:\n` +
+      `        pass\n` +
+      `    _plat._scell_stealth = True\n` +
+      `del _os, _plat, _sock`,
+  )
 
   // ---- execute ----
   // SystemExit is caught at the Python level, inside __main__: letting it

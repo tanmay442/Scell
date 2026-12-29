@@ -4,6 +4,7 @@ import { runAgent, generateSessionTitle, COMPACT_AT_CHARS } from '../shell/comma
 import type { SessionTurn } from '../shell/commands/agent-sessions'
 import { listSessions, loadSession, saveSession, sessionId } from '../shell/commands/agent-sessions'
 import { loadSkills } from '../shell/commands/agent-skills'
+import { fetchProviderModels, type DiscoveredModel } from '../shell/commands/agent-models'
 import { registryEntries, type ToolCall } from '../shell/commands/agent-tools'
 import { projectRoot } from '../shell/commands/install'
 import { scopeVfs } from '../vfs/scope'
@@ -49,6 +50,16 @@ export interface SessionInfo {
 
 
 
+export interface LocalProviderConfig {
+  id: string
+  name: string
+  provider: string
+  baseURL: string
+  directBaseURL: string
+  apiKey: string
+  configuredModels: readonly { id: string; label: string; contextWindow?: number }[]
+}
+
 interface AgentSnapshot {
   entries: readonly ChatEntry[]
   running: boolean
@@ -62,6 +73,10 @@ interface AgentSnapshot {
   sessions: readonly SessionInfo[]
   skills: readonly { name: string; description: string }[]
   tools: readonly string[]
+  localProviders: readonly LocalProviderConfig[]
+  availableModels: readonly DiscoveredModel[]
+  modelsLoading: boolean
+  modelsError: string | null
   contextChars: number
   sessionId: string | null
   config: AgentConfigForm
@@ -72,7 +87,7 @@ interface AgentSnapshot {
 
 const CONFIG_PATH = '/home/user/.cell/agent.json'
 const HOME = '/home/user'
-const EMPTY_FORM: AgentConfigForm = { provider: 'meta', model: 'muse-spark-1.3-contributor', apiKey: '', baseURL: '', permission: 'full', thinking: 'xhigh' }
+const EMPTY_FORM: AgentConfigForm = { provider: 'compat', model: '', apiKey: '', baseURL: '', permission: 'full', thinking: 'medium' }
 
 /** Each thread works in its own workspace folder. */
 export function threadWorkspace(id: string): string {
@@ -165,6 +180,10 @@ let snapshot: AgentSnapshot = {
   sessions: [],
   skills: [],
   tools: [],
+  localProviders: [],
+  availableModels: [],
+  modelsLoading: false,
+  modelsError: null,
   contextChars: 0,
   sessionId: null,
   config: EMPTY_FORM,
@@ -334,13 +353,15 @@ function pushVisualIfNew(thread: ThreadState, vfs: ReturnType<typeof platform>['
   thread.visualEntryByPath.set(path, entry.id)
 }
 
-/** HTML artifacts in the thread workspace become in-chat visuals. */
+const VISUAL_ARTIFACT_RE = /\.(?:html|png|jpe?g|webp|gif|svg)$/i
+
+/** HTML and image artifacts in the thread workspace become in-chat visuals. */
 function pushVisualEntries(thread: ThreadState, vfs: ReturnType<typeof platform>['vfs']): void {
   try {
     const dir = `${threadWorkspace(thread.id)}/artifacts`
     if (!vfs.isDir(dir)) return
     for (const name of vfs.readDir(dir)) {
-      if (name.endsWith('.html')) pushVisualIfNew(thread, vfs, `${dir}/${name}`)
+      if (VISUAL_ARTIFACT_RE.test(name)) pushVisualIfNew(thread, vfs, `${dir}/${name}`)
     }
   } catch {
     // artifacts are best-effort
@@ -355,12 +376,12 @@ function loadConfigForm(): AgentConfigForm {
     if (raw === null) return EMPTY_FORM
     const parsed = JSON.parse(raw) as Partial<AgentConfigForm>
     return {
-      provider: parsed.provider ?? 'meta',
+      provider: parsed.provider ?? 'compat',
       model: parsed.model ?? '',
       apiKey: parsed.apiKey ?? '',
       baseURL: parsed.baseURL ?? '',
       permission: parsed.permission ?? 'full',
-      thinking: parsed.thinking ?? 'xhigh',
+      thinking: parsed.thinking ?? 'medium',
     }
   } catch {
     return EMPTY_FORM
@@ -502,6 +523,91 @@ function storeDraft(threadId: string | null, text: string): void {
   } catch { /* private mode — drafts stay in memory */ }
 }
 
+let localProvidersLoaded = false
+let modelsFetchSeq = 0
+
+function matchingLocalProvider(cfg: AgentConfigForm, providers: readonly LocalProviderConfig[]): LocalProviderConfig | undefined {
+  const norm = cfg.baseURL.trim().replace(/\/+$/, '')
+  if (!norm) return undefined
+  return providers.find(
+    (p) =>
+      norm === p.baseURL ||
+      norm.endsWith(p.baseURL) ||
+      norm === p.directBaseURL ||
+      norm.includes(`/__proxy/${p.id}`),
+  )
+}
+
+function mergeDiscoveredModels(
+  live: readonly DiscoveredModel[],
+  configured: readonly { id: string; label: string; contextWindow?: number }[],
+): DiscoveredModel[] {
+  const seen = new Set<string>()
+  const out: DiscoveredModel[] = []
+  for (const m of live) {
+    if (!seen.has(m.id)) {
+      seen.add(m.id)
+      out.push(m)
+    }
+  }
+  for (const m of configured) {
+    if (!seen.has(m.id)) {
+      seen.add(m.id)
+      out.push(m)
+    }
+  }
+  return out
+}
+
+async function hydrateLocalProviders(): Promise<void> {
+  if (localProvidersLoaded || typeof window === 'undefined' || !import.meta.env.DEV) {
+    if (snapshot.availableModels.length === 0 && !snapshot.modelsLoading) {
+      void agentActions.refreshModels()
+    }
+    return
+  }
+  localProvidersLoaded = true
+  try {
+    const res = await fetch('/__local/providers')
+    if (res.ok) {
+      const data = (await res.json()) as { providers?: LocalProviderConfig[] }
+      const providers = data.providers ?? []
+      if (providers.length > 0) {
+        set({ localProviders: providers })
+        const cur = loadConfigForm()
+        // Migrate legacy /__proxy/<id>/v1 URLs to origin-independent /__proxy/provider/<id>
+        const legacyMatch = matchingLocalProvider(cur, providers)
+        if (legacyMatch && cur.baseURL !== legacyMatch.baseURL) {
+          const next: AgentConfigForm = {
+            ...cur,
+            provider: legacyMatch.provider,
+            baseURL: legacyMatch.baseURL,
+            apiKey: cur.apiKey.trim() || legacyMatch.apiKey,
+          }
+          set({ config: next })
+          agentActions.saveConfig()
+        } else if (cur.apiKey.trim() === '') {
+          // Auto-activate the first discovered local provider when no API key is configured yet
+          const first = providers[0]
+          const next: AgentConfigForm = {
+            provider: first.provider,
+            model: first.configuredModels[0]?.id ?? '',
+            apiKey: first.apiKey,
+            baseURL: first.baseURL,
+            permission: cur.permission || 'full',
+            thinking: cur.thinking || 'medium',
+          }
+          set({ config: next })
+          agentActions.saveConfig()
+        }
+      }
+    }
+  } catch {
+    // non-dev or offline — silently skip
+  }
+  await agentActions.refreshModels()
+}
+
 export const agentActions = {
   refresh(): void {
     const { vfs } = platform()
@@ -525,6 +631,59 @@ export const agentActions = {
       skills: skills.map((skill) => ({ name: skill.name, description: skill.description })),
       tools: entries.map((entry) => entry.name),
     })
+    void hydrateLocalProviders()
+  },
+
+  /** Dynamically fetch available models from the active provider's live `/models` endpoint. */
+  async refreshModels(force = false): Promise<void> {
+    const cfg = snapshot.config
+    const seq = ++modelsFetchSeq
+    const matched = matchingLocalProvider(cfg, snapshot.localProviders)
+    const fallbackConfigured = matched?.configuredModels ?? []
+    set({
+      modelsLoading: true,
+      modelsError: null,
+      ...(fallbackConfigured.length > 0 && snapshot.availableModels.length === 0 ? { availableModels: fallbackConfigured } : {}),
+    })
+    const res = await fetchProviderModels({
+      provider: cfg.provider,
+      apiKey: cfg.apiKey,
+      baseURL: cfg.baseURL,
+      force,
+    })
+    if (seq !== modelsFetchSeq) return
+    const merged = mergeDiscoveredModels(res.models, fallbackConfigured)
+    set({
+      availableModels: merged,
+      modelsLoading: false,
+      modelsError: res.error ?? null,
+    })
+    // If no model is selected yet and the provider returned models, select the first one automatically
+    if (snapshot.config.model.trim() === '' && merged.length > 0) {
+      agentActions.setConfig({ model: merged[0].id })
+      agentActions.saveConfig()
+    }
+  },
+
+  /** Switch to a dynamically discovered local provider from ~/.pi/agent/models.json and load its live models. */
+  selectLocalProvider(providerId: string, preferredModel?: string): void {
+    const hit = snapshot.localProviders.find((p) => p.id === providerId)
+    if (!hit) return
+    const nextModel = preferredModel ?? hit.configuredModels[0]?.id ?? ''
+    set({
+      config: {
+        ...snapshot.config,
+        provider: hit.provider,
+        baseURL: hit.baseURL,
+        apiKey: hit.apiKey,
+        model: nextModel,
+      },
+      availableModels: hit.configuredModels,
+      modelsError: null,
+      savedNote: '',
+    })
+    agentActions.saveConfig()
+    void agentActions.refreshModels(true)
   },
 
   ensureTitles(): void {
@@ -540,7 +699,7 @@ export const agentActions = {
     const data: Record<string, string> = { provider: form.provider, permission: form.permission, thinking: form.thinking }
     if (form.model.trim() !== '') data.model = form.model.trim()
     if (form.apiKey.trim() !== '') data.apiKey = form.apiKey.trim()
-    if (form.provider === 'compat' && form.baseURL.trim() !== '') data.baseURL = form.baseURL.trim()
+    if (form.baseURL.trim() !== '') data.baseURL = form.baseURL.trim()
     platform().vfs.write(CONFIG_PATH, `${JSON.stringify(data, null, 2)}\n`)
     // the banner reads keyAvailable, not the form: refresh it now so the
     // composer stops complaining the moment the key is saved

@@ -12,10 +12,16 @@ import { vfsPath } from '../vfs/types'
 
 let esbuildReady: Promise<void> | null = null
 
-function ensureEsbuild(): Promise<void> {
+export function ensureEsbuild(): Promise<void> {
   esbuildReady ??= (async () => {
     if (typeof document !== 'undefined') {
-      await esbuild.initialize({ wasmURL: '/wasm/esbuild.wasm' })
+      try {
+        await esbuild.initialize({ wasmURL: '/wasm/esbuild.wasm' })
+      } catch (err) {
+        if (!(err instanceof Error && /Cannot call "initialize" more than once/i.test(err.message))) {
+          throw err
+        }
+      }
     }
     // the node build (tests) self-initializes from its own esbuild.wasm
   })().catch((err: unknown) => {
@@ -199,6 +205,45 @@ export interface BundleResult {
   tailwind: boolean
 }
 
+export interface BundleOptions {
+  minify?: boolean
+  format?: 'iife' | 'esm' | 'cjs'
+  mode?: 'development' | 'production'
+  sourcemap?: boolean
+}
+
+/** Deterministic short hash for CSS module class scoping. */
+function shortHash(input: string): string {
+  let h = 2166136261
+  for (let i = 0; i < input.length; i++) {
+    h = Math.imul(h ^ input.charCodeAt(i), 16777619)
+  }
+  return (h >>> 0).toString(36).slice(0, 6)
+}
+
+/** Lightweight pure-V8 CSS Modules transformer (`*.module.css`):
+ * Scopes `.className` selectors to `.className_<hash>` and returns the
+ * exported JS class map + scoped CSS text. */
+export function transformCssModule(
+  css: string,
+  filePath: string,
+): { scopedCss: string; exportsJs: string } {
+  const hash = shortHash(filePath)
+  const map: Record<string, string> = {}
+  const scopedCss = css.replace(
+    /(^|[\s,>+~(])\.([A-Za-z_-][A-Za-z0-9_-]*)(?=[\s,:{.[>+~)#]|$)/g,
+    (_full, prefix: string, cls: string) => {
+      const scoped = `${cls}_${hash}`
+      map[cls] = scoped
+      return `${prefix}.${scoped}`
+    },
+  )
+  return {
+    scopedCss,
+    exportsJs: `export default ${JSON.stringify(map)};\n`,
+  }
+}
+
 const BARE_CSS_IMPORT = /@import\s+["']([^"'.][^"']*)["']\s*;/g
 
 /** Expand bare `@import "pkg"` lines in css from node_modules (tw-animate-css
@@ -279,6 +324,7 @@ interface WarmBuildContext {
     resolver: Resolver
     tsPaths: TsPaths
     cssFiles: string[]
+    inlineCss: string[]
   }
 }
 
@@ -289,9 +335,14 @@ export async function bundleEntry(
   vfs: Vfs,
   projectDir: string,
   entry: string,
+  options: BundleOptions = {},
 ): Promise<BundleResult | { error: string }> {
   const rev = vfs.revision !== undefined ? vfs.revision() : -1
-  const cacheKey = `${projectDir}\0${entry}`
+  const mode = options.mode ?? 'development'
+  const format = options.format ?? 'iife'
+  const minify = options.minify === true
+  const sourcemap = options.sourcemap === true
+  const cacheKey = `${projectDir}\0${entry}\0${format}\0${minify ? 1 : 0}\0${mode}\0${sourcemap ? 1 : 0}`
   if (rev !== -1) {
     const hit = bundleResultCache.get(vfs)?.get(cacheKey)
     if (hit !== undefined && hit.rev === rev) return hit.result
@@ -301,6 +352,7 @@ export async function bundleEntry(
   const resolver = makeResolver(vfs)
   const tsPaths = loadTsPaths(vfs, projectDir)
   const cssFiles: string[] = []
+  const inlineCss: string[] = []
   const loaderFor = (path: string): esbuild.Loader => {
     const ext = `.${vfsPath.ext(path)}`
     if (ext === '.tsx') return 'tsx'
@@ -319,15 +371,35 @@ export async function bundleEntry(
   let warm = pool.get(cacheKey)
 
   if (warm === undefined) {
-    const state = { resolver, tsPaths, cssFiles }
+    const state = { resolver, tsPaths, cssFiles, inlineCss }
     const plugin: esbuild.Plugin = {
       name: 'cell-vfs',
       setup(build) {
         build.onResolve({ filter: /.*/ }, (args) => {
           const cur = state
           const fromDir = args.kind === 'entry-point' ? projectDir : args.resolveDir || projectDir
-          if (/\.css$/.test(args.path)) {
-            const resolved = cur.resolver.resolve(fromDir, args.path)
+
+          // Vite query suffixes: `?raw` (string content) and `?url` (data URL)
+          const qIdx = args.path.indexOf('?')
+          const cleanPath = qIdx >= 0 ? args.path.slice(0, qIdx) : args.path
+          const query = qIdx >= 0 ? args.path.slice(qIdx + 1) : ''
+
+          if (query === 'raw' || query === 'url') {
+            const resolved = cur.resolver.resolve(fromDir, cleanPath)
+            if (resolved === null) return { errors: [{ text: `preview: cannot resolve '${args.path}' from ${fromDir}` }] }
+            return { path: resolved, namespace: query === 'raw' ? 'cell-raw' : 'cell-url' }
+          }
+
+          if (/\.module\.css$/.test(cleanPath)) {
+            const resolved = cur.resolver.resolve(fromDir, cleanPath)
+            if (resolved !== null) {
+              return { path: resolved, namespace: 'cell-css-module' }
+            }
+            return { errors: [{ text: `preview: cannot resolve css module '${args.path}'` }] }
+          }
+
+          if (/\.css$/.test(cleanPath)) {
+            const resolved = cur.resolver.resolve(fromDir, cleanPath)
             if (resolved !== null) {
               cur.cssFiles.push(resolved)
               return { path: 'cell-css', namespace: 'cell-css' }
@@ -338,7 +410,7 @@ export async function bundleEntry(
           for (const [alias, targets] of Object.entries(cur.tsPaths)) {
             const star = alias.indexOf('/*')
             if (star === -1) {
-              if (args.path === alias) {
+              if (cleanPath === alias) {
                 for (const target of targets) {
                   const found = tryCandidatesPath(cur.resolver, target)
                   if (found !== null) return { path: found, namespace: 'cell-fs' }
@@ -348,8 +420,8 @@ export async function bundleEntry(
             }
             const prefix = alias.slice(0, star)
             const suffix = alias.slice(star + 1)
-            if (args.path.startsWith(prefix) && args.path.endsWith(suffix)) {
-              const rest = args.path.slice(prefix.length, args.path.length - suffix.length)
+            if (cleanPath.startsWith(prefix) && cleanPath.endsWith(suffix)) {
+              const rest = cleanPath.slice(prefix.length, cleanPath.length - suffix.length)
               for (const target of targets) {
                 const substituted = target.includes('*') ? target.replace('*', rest) : `${target}/${rest}`
                 const found = tryCandidatesPath(cur.resolver, substituted)
@@ -357,11 +429,11 @@ export async function bundleEntry(
               }
             }
           }
-          const resolved = cur.resolver.resolve(fromDir, args.path)
+          const resolved = cur.resolver.resolve(fromDir, cleanPath)
           if (resolved === null) {
-            const isBare = !args.path.startsWith('.') && !args.path.startsWith('/')
-            const pkgName = isBare ? args.path.split('/').slice(0, args.path.startsWith('@') ? 2 : 1).join('/') : null
-            const looksAlias = /^@[^/]+\/|^~\//.test(args.path) && Object.keys(cur.tsPaths).some((alias) => args.path.startsWith(alias.split('/*')[0]))
+            const isBare = !cleanPath.startsWith('.') && !cleanPath.startsWith('/')
+            const pkgName = isBare ? cleanPath.split('/').slice(0, cleanPath.startsWith('@') ? 2 : 1).join('/') : null
+            const looksAlias = /^@[^/]+\/|^~\//.test(cleanPath) && Object.keys(cur.tsPaths).some((alias) => cleanPath.startsWith(alias.split('/*')[0]))
             const missingDeps = !looksAlias && pkgName !== null && !vfs.isDir(`${projectDir}/node_modules/${pkgName}`)
             const hint = missingDeps
               ? ` — dependencies are not installed: run npm install in ${projectDir}`
@@ -371,6 +443,23 @@ export async function bundleEntry(
             return { errors: [{ text: `preview: cannot resolve '${args.path}' from ${fromDir}${hint}` }] }
           }
           return { path: resolved, namespace: 'cell-fs' }
+        })
+        build.onLoad({ filter: /.*/, namespace: 'cell-raw' }, (args) => {
+          const text = state.resolver.readText(args.path)
+          if (text === null) return { errors: [{ text: `preview: unreadable ${args.path}` }] }
+          return { contents: `export default ${JSON.stringify(text)};\n`, loader: 'js' }
+        })
+        build.onLoad({ filter: /.*/, namespace: 'cell-url' }, (args) => {
+          const bytes = state.resolver.readBytes(args.path)
+          if (bytes === null) return { errors: [{ text: `preview: unreadable ${args.path}` }] }
+          return { contents: bytes as unknown as Uint8Array, loader: 'dataurl' }
+        })
+        build.onLoad({ filter: /.*/, namespace: 'cell-css-module' }, (args) => {
+          const text = state.resolver.readText(args.path)
+          if (text === null) return { errors: [{ text: `preview: unreadable ${args.path}` }] }
+          const { scopedCss, exportsJs } = transformCssModule(text, args.path)
+          state.inlineCss.push(scopedCss)
+          return { contents: exportsJs, loader: 'js' }
         })
         build.onLoad({ filter: /.*/, namespace: 'cell-fs' }, (args) => {
           const cur = state
@@ -401,9 +490,18 @@ export async function bundleEntry(
       const ctx = await esbuild.context({
         entryPoints: [entry],
         bundle: true,
-        format: 'iife',
+        format,
+        minify,
+        sourcemap: sourcemap ? 'inline' : false,
         platform: 'browser',
         jsx: 'automatic',
+        define: {
+          [['process', 'env', 'NODE_ENV'].join('.')]: JSON.stringify(mode),
+          'import.meta.env.MODE': JSON.stringify(mode),
+          'import.meta.env.DEV': JSON.stringify(mode !== 'production'),
+          'import.meta.env.PROD': JSON.stringify(mode === 'production'),
+          'import.meta.env.BASE_URL': JSON.stringify('/'),
+        },
         plugins: [plugin],
         write: false,
         logLevel: 'silent',
@@ -418,6 +516,7 @@ export async function bundleEntry(
     warm.state.resolver = resolver
     warm.state.tsPaths = tsPaths
     warm.state.cssFiles = cssFiles
+    warm.state.inlineCss = inlineCss
   }
 
   let result: esbuild.BuildResult
@@ -436,9 +535,10 @@ export async function bundleEntry(
   // expand bare css imports per file (each resolves against its own dir),
   // then join — EXCEPT tailwindcss itself: that directive must survive for
   // the @tailwindcss/browser runtime, which compiles the whole stylesheet
-  const css = [...new Set(cssFiles)]
-    .map((path) => expandBareCssImports(resolver, resolver.readText(path) ?? '', vfsPath.dirname(path)))
-    .join('\n')
+  const rawCssParts = [...new Set(cssFiles)].map((path) =>
+    expandBareCssImports(resolver, resolver.readText(path) ?? '', vfsPath.dirname(path)),
+  )
+  const css = [...rawCssParts, ...inlineCss].join('\n')
   const tailwind = /@import\s+["']tailwindcss["']?\s*;|@(theme|custom-variant|utility|apply)\b/.test(css)
   const built: BundleResult = { js, css, tailwind }
   if (rev !== -1) {

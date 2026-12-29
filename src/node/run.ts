@@ -248,8 +248,87 @@ function attachWarmWatch(slot: WarmNodeSlot, vfs: Vfs): void {
 }
 
 /**
+ * Pure-V8 in-isolate fallback adapter for environments without nested Web Workers
+ * (Cloudflare Workers / workerd, headless single-isolate V8 runtimes, unit tests).
+ * Loads `./runtime-worker` once in-process and routes `postMessage` / `onmessage`
+ * through a serialized queue with full VFS diff write-back parity.
+ */
+interface InIsolateWorkerLike {
+  onmessage: ((event: MessageEvent) => void) | null
+  onerror: ((event: ErrorEvent) => void) | null
+  postMessage(message: unknown, transfer?: Transferable[]): void
+  terminate(): void
+}
+
+let inIsolateQueue: Promise<void> = Promise.resolve()
+let inIsolateSink: ((data: unknown) => void) | null = null
+let inIsolateReady: Promise<(ev: { data: unknown }) => Promise<void>> | null = null
+
+function loadInIsolateHandler(): Promise<(ev: { data: unknown }) => Promise<void>> {
+  inIsolateReady ??= (async () => {
+    const g = globalThis as unknown as {
+      self?: { postMessage?: (msg: unknown) => void; onmessage?: ((ev: { data: unknown }) => Promise<void>) | null }
+    }
+    const bridge = {
+      postMessage: (msg: unknown) => {
+        inIsolateSink?.(msg)
+      },
+      onmessage: null as ((ev: { data: unknown }) => Promise<void>) | null,
+    }
+    if (g.self === undefined || typeof g.self.postMessage !== 'function') {
+      g.self = bridge
+    } else {
+      const prevPost = g.self.postMessage.bind(g.self)
+      g.self.postMessage = (msg: unknown) => {
+        if (inIsolateSink) inIsolateSink(msg)
+        else prevPost(msg)
+      }
+    }
+    await import('./runtime-worker')
+    const handler = g.self.onmessage
+    if (typeof handler !== 'function') throw new Error('in-isolate runtime handler failed to attach')
+    return handler
+  })().catch((err: unknown) => {
+    inIsolateReady = null
+    throw err
+  })
+  return inIsolateReady
+}
+
+function createInIsolateWorker(): Worker {
+  const adapter: InIsolateWorkerLike = {
+    onmessage: null,
+    onerror: null,
+    postMessage(message: unknown) {
+      const run = inIsolateQueue.then(async () => {
+        const handler = await loadInIsolateHandler()
+        const prevSink = inIsolateSink
+        inIsolateSink = (data: unknown) => {
+          adapter.onmessage?.({ data } as MessageEvent)
+        }
+        try {
+          await handler({ data: message })
+        } catch (err) {
+          adapter.onerror?.({ message: err instanceof Error ? err.message : String(err) } as ErrorEvent)
+        } finally {
+          inIsolateSink = prevSink
+        }
+      })
+      inIsolateQueue = run.catch(() => {})
+    },
+    terminate() {
+      adapter.onmessage = null
+      adapter.onerror = null
+    },
+  }
+  return adapter as unknown as Worker
+}
+
+/**
  * Run one "node process": reuses a warm delta-synced V8 worker when idle
- * (falling back to a fresh worker on concurrent runs, timeouts, or errors).
+ * (falling back to a fresh worker on concurrent runs, timeouts, or errors;
+ * and seamlessly falling back to the single-isolate in-process runtime when
+ * nested `Worker` is unavailable, such as Cloudflare Workers / headless V8).
  * Worker writes are applied back to the VFS when the process exits.
  */
 export function runNodeProcess(vfs: Vfs, options: NodeRunOptions): Promise<NodeRunResult> {
@@ -271,20 +350,23 @@ export function runNodeProcess(vfs: Vfs, options: NodeRunOptions): Promise<NodeR
         useDelta = true
       }
     } else {
-      // ISOLATE-GATE: worker-loader — same story as python-cmd.ts, same
-      // honest status: nested Worker for browser/node; the in-isolate port
-      // (no nested workers on CF, Blob-URL loading, worker.terminate
-      // kill-switch) is NOT implemented. See docs/ISOLATE_SEAM.md.
-      try {
-        worker = new Worker(new URL('./runtime-worker.ts', import.meta.url), { type: 'module' })
-      } catch (err) {
-        resolve({
-          stdout: '',
-          stderr: `node: cannot start the runtime isolate: ${err instanceof Error ? err.message : String(err)}\n`,
-          exitCode: 1,
-          timedOut: false,
-        })
-        return
+      // ISOLATE-GATE: worker-loader — uses a nested Web Worker in browsers
+      // (non-blocking UI + terminate kill-switch), and falls back to the pure
+      // single-isolate in-process runtime when `Worker` is unavailable.
+      if (typeof Worker === 'undefined') {
+        worker = createInIsolateWorker()
+      } else {
+        try {
+          worker = new Worker(new URL('./runtime-worker.ts', import.meta.url), { type: 'module' })
+        } catch (err) {
+          resolve({
+            stdout: '',
+            stderr: `node: cannot start the runtime isolate: ${err instanceof Error ? err.message : String(err)}\n`,
+            exitCode: 1,
+            timedOut: false,
+          })
+          return
+        }
       }
       if (canPool && warmNodeSlot === null) {
         slot = {

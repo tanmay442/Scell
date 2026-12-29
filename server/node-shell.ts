@@ -148,15 +148,21 @@ export function createNodeShell(root: string): ShellLike {
           if (envMuted) return
           const prevTail = store === 'out' ? outTail : errTail
           const merged = prevTail + chunk
-          const at = merged.indexOf(`\n${marker}\n`)
+          const at = merged.indexOf(marker)
           let forward = merged
           if (at !== -1) {
             envMuted = true
-            forward = merged.slice(0, at)
+            forward = merged.slice(0, at > 0 && merged[at - 1] === '\n' ? at - 1 : at)
           }
           const parts = forward.split('\n')
+          // Hold back trailing partial line that could be the start of marker across chunks
+          const lastPart = parts[parts.length - 1]
           for (let i = 0; i < parts.length - 1; i++) {
             let line = parts[i]
+            if (line.includes(marker)) {
+              envMuted = true
+              break
+            }
             if (line.length > MAX_LINE_BYTES) {
               line = `${line.slice(0, MAX_LINE_BYTES)}${receipt(line.length - MAX_LINE_BYTES)}`.slice(0, -1)
             }
@@ -171,7 +177,7 @@ export function createNodeShell(root: string): ShellLike {
               }
             }
           }
-          const last = parts[parts.length - 1]
+          const last = envMuted ? '' : lastPart
           if (store === 'out') outTail = last.length > MAX_LINE_BYTES ? last.slice(-MAX_LINE_BYTES) : last
           else errTail = last.length > MAX_LINE_BYTES ? last.slice(-MAX_LINE_BYTES) : last
         }

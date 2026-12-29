@@ -17,6 +17,9 @@ const SUCCESS = 0;
 const EBADF = 8;
 const ENOSYS = 52;
 
+/** tsgo's exit status for a panic. */
+const EXIT_PANIC = 70;
+
 /** Thrown by the WASI `proc_exit` import to end a run. */
 export class WasiExit extends Error {
     constructor(code) {
@@ -36,6 +39,15 @@ const OP_REMOVE = 6;
 const OP_CHTIMES = 7;
 
 const KIND_CHAR = { file: "f", directory: "d", symlink: "l", other: "o" };
+
+/**
+ * A host function for the module. JS gets each i32 as a signed number, but
+ * the module only passes addresses, sizes and ids: an address above 2 GiB
+ * must not be negative. (An i64 is a BigInt.)
+ */
+function hostFunction(call) {
+    return (...values) => call(...values.map(value => (typeof value === "number" ? value >>> 0 : value)));
+}
 
 /**
  * The result of a host write method: undefined or true when it worked,
@@ -225,9 +237,9 @@ function prepareRun(module, options) {
     };
     const imports = { wasi_snapshot_preview1: {}, ts_host: {} };
     for (const { module: name, name: field } of WebAssembly.Module.imports(module)) {
-        if (name === "wasi_snapshot_preview1") imports[name][field] = wasi[field] ?? (() => ENOSYS);
+        if (name === "wasi_snapshot_preview1") imports[name][field] = hostFunction(wasi[field] ?? (() => ENOSYS));
     }
-    imports.ts_host.fs = (op, ptr, len) => {
+    imports.ts_host.fs = hostFunction((op, ptr, len) => {
         // Zero-copy view into WASM linear memory (TextDecoder reads non-SAB views directly).
         const result = fsCall(fs, op, u8().subarray(ptr, ptr + len));
         if (result === undefined) return -1;
@@ -237,11 +249,11 @@ function prepareRun(module, options) {
         }
         staged = result;
         return staged.length;
-    };
-    imports.ts_host.fs_take = ptr => {
+    });
+    imports.ts_host.fs_take = hostFunction(ptr => {
         u8().set(staged, ptr);
         staged = undefined;
-    };
+    });
 
     let exports;
     return {
@@ -254,23 +266,31 @@ function prepareRun(module, options) {
             if (diagnosticsJson) flags |= FLAG_DIAGNOSTICS_JSON;
             if (caseInsensitive) flags |= FLAG_CASE_INSENSITIVE;
             const request = encoder.encode([cwd, String(flags), ...args].join("\0"));
-            const input = exports.ts_input(request.length);
+            const input = exports.ts_input(request.length) >>> 0;
             u8().set(request, input);
             return exports.ts_run;
         },
         /** The result of a `ts_run` call that returned `exitCode` or threw `error`. */
         result(exitCode, error) {
-            if (error !== undefined) {
-                if (!(error instanceof WasiExit)) {
-                    error.stderr = stderrText + stderrDecoder.decode();
-                    throw error;
-                }
+            if (error instanceof WasiExit) {
                 exitCode = error.code;
+            } else if (error instanceof WebAssembly.RuntimeError && /unreachable/i.test(error.message)) {
+                exitCode = EXIT_PANIC;
+                try {
+                    exports.ts_trapped?.();
+                } catch {
+                    // The panic was in the output code.
+                }
+                const mb = Math.round(memory.buffer.byteLength / 2 ** 20);
+                stderr(encoder.encode(`tsgo: panic with ${mb} MB of memory in use (the limit is 4096 MB)\n${error.stack}\n`));
+            } else if (error !== undefined) {
+                error.stderr = stderrText + stderrDecoder.decode();
+                throw error;
             }
             let diagnostics;
             if (diagnosticsJson) {
-                const ptr = exports.ts_output();
-                const len = exports.ts_output_len();
+                const ptr = exports.ts_output() >>> 0;
+                const len = exports.ts_output_len() >>> 0;
                 diagnostics = len ? JSON.parse(decoder.decode(u8().subarray(ptr, ptr + len))) : [];
             }
             return { exitCode, diagnostics };

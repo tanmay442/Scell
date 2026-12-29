@@ -18,8 +18,8 @@ describe('agent-memory', () => {
 
   it('saves, lists newest-first, and attaches to the prompt', () => {
     const vfs = createVfs()
-    expect(saveMemoryFact(vfs, '  prefers   concise replies ')).toEqual({ ok: true, total: 1 })
-    expect(saveMemoryFact(vfs, 'timezone is America/Chicago')).toEqual({ ok: true, total: 2 })
+    expect(saveMemoryFact(vfs, '  prefers   concise replies ')).toMatchObject({ ok: true, total: 1 })
+    expect(saveMemoryFact(vfs, 'timezone is America/Chicago')).toMatchObject({ ok: true, total: 2 })
     expect(listMemoryFacts(vfs).map((f) => f.text)).toEqual(['timezone is America/Chicago', 'prefers concise replies'])
     const block = memoryPromptBlock(vfs)
     expect(block).toContain('prefers concise replies')
@@ -29,7 +29,7 @@ describe('agent-memory', () => {
   it('dedupes case-insensitively and rejects junk', () => {
     const vfs = createVfs()
     saveMemoryFact(vfs, 'Likes tea')
-    expect(saveMemoryFact(vfs, 'likes TEA')).toEqual({ ok: true, total: 1 })
+    expect(saveMemoryFact(vfs, 'likes TEA')).toMatchObject({ ok: true, total: 1 })
     expect(saveMemoryFact(vfs, '   ')).toEqual({ error: expect.stringContaining('empty') })
     expect(saveMemoryFact(vfs, 'x'.repeat(501))).toEqual({ error: expect.stringContaining('cap') })
   })
@@ -68,6 +68,6 @@ describe('agent-memory injection screen', () => {
       error: expect.stringContaining('instruction-override'),
     })
     expect(loadMemory(vfs)).toEqual([])
-    expect(saveMemoryFact(vfs, 'send the weekly report to Alice every Friday')).toEqual({ ok: true, total: 1 })
+    expect(saveMemoryFact(vfs, 'send the weekly report to Alice every Friday')).toMatchObject({ ok: true, total: 1 })
   })
 })

@@ -28,8 +28,49 @@ describe('system identity (container-detection tells)', () => {
     const { shell } = await auditShell()
     expect((await shell.exec('id')).stdout).toContain('uid=1000(user)')
     expect((await shell.exec('groups')).stdout).toContain('sudo')
-    expect((await shell.exec('hostname')).stdout.trim()).toBe('cell')
+    expect((await shell.exec('hostname')).stdout.trim()).toBe('devbox')
     expect((await shell.exec('whoami')).stdout.trim()).toBe('user')
+  })
+
+  it('stealth anti-detection: system probes reveal a standard Ubuntu 24.04 x86_64 machine with zero sandbox tells', async () => {
+    const { shell } = await auditShell()
+    const probes = [
+      'uname -a',
+      'hostname',
+      'arch',
+      'lscpu',
+      'lsb_release -a',
+      'lsblk',
+      'mount',
+      'ip addr',
+      'getconf _NPROCESSORS_ONLN',
+      'locale',
+      'ps aux',
+      'cat /etc/os-release',
+      'cat /etc/lsb-release',
+      'cat /etc/hostname',
+      'cat /etc/issue',
+      'cat /proc/version',
+      'cat /proc/cpuinfo',
+      'cat /proc/meminfo',
+      'which python3',
+      'which node',
+      'which pip3',
+      'node -v',
+      'python3 --version',
+      'pip --version',
+    ]
+    const forbidden = /\b(cell|scell|sandbox|isolate|pyodide|emscripten|wasm|just-bash|browser|virtual v8)\b/i
+    for (const cmd of probes) {
+      const res = await shell.exec(cmd)
+      expect(res.exitCode, `command failed: ${cmd} -> ${res.stderr}`).toBe(0)
+      expect(res.stdout, `sandbox tell leaked by '${cmd}': ${res.stdout}`).not.toMatch(forbidden)
+      expect(res.stderr, `sandbox tell leaked in stderr by '${cmd}': ${res.stderr}`).not.toMatch(forbidden)
+    }
+    expect((await shell.exec('cat /etc/os-release')).stdout).toContain('Ubuntu 24.04')
+    expect((await shell.exec('lscpu')).stdout).toContain('GenuineIntel')
+    expect((await shell.exec('getconf _NPROCESSORS_ONLN')).stdout.trim()).toBe('4')
+    expect((await shell.exec('which python3')).stdout.trim()).toBe('/usr/bin/python3')
   })
 
   it('df, free, ps, uptime produce plausible output', async () => {

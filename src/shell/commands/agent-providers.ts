@@ -203,14 +203,16 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 /** POST with jittered backoff on 429/529/5xx/timeout (P0-7). Model calls
  * happen before any tool runs, so a retried call cannot double-execute. */
-async function fetchWithRetry(url: string, init: RequestInit, attempts = 3): Promise<Response> {
+async function fetchWithRetry(url: string, init: RequestInit, attempts = 4): Promise<Response> {
   let lastError: unknown = null
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
       const response = await fetch(url, init)
       if (response.ok || !RETRYABLE_STATUS.has(response.status) || attempt === attempts) return response
-      // drain nothing — the caller reads the final failure body
-      await sleep(Math.min(5000, 300 * 2 ** (attempt - 1)) + Math.random() * 250)
+      const retryAfter = response.headers.get('retry-after')
+      const headerMs = retryAfter && /^\d+$/.test(retryAfter.trim()) ? Math.min(10_000, Number(retryAfter.trim()) * 1000) : 0
+      const backoffMs = Math.max(headerMs, Math.min(6000, 400 * 2 ** (attempt - 1)) + Math.random() * 250)
+      await sleep(backoffMs)
     } catch (err) {
       lastError = err
       if (attempt === attempts) throw err
@@ -527,6 +529,38 @@ async function readAnthropicStream(
   }
 }
 
+/** Attach an ephemeral prompt-cache breakpoint to the latest user turn (when
+ * there are >= 2 messages) so multi-step tool loops hit Anthropic's prefix
+ * cache across the entire conversation history without mutating live state. */
+function withConversationCacheBreakpoint(
+  messages: Array<{ role: 'user' | 'assistant'; content: unknown }>,
+): Array<{ role: 'user' | 'assistant'; content: unknown }> {
+  if (messages.length < 2) return messages
+  let targetIdx = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'user') {
+      targetIdx = i
+      break
+    }
+  }
+  if (targetIdx === -1) return messages
+  return messages.map((msg, idx) => {
+    if (idx !== targetIdx) return msg
+    if (typeof msg.content === 'string') {
+      return { role: msg.role, content: [{ type: 'text', text: msg.content, cache_control: { type: 'ephemeral' } }] }
+    }
+    if (Array.isArray(msg.content) && msg.content.length > 0) {
+      const blocks = msg.content.map((b, bi) =>
+        bi === (msg.content as unknown[]).length - 1 && typeof b === 'object' && b !== null
+          ? { ...(b as Record<string, unknown>), cache_control: { type: 'ephemeral' } }
+          : b,
+      )
+      return { role: msg.role, content: blocks }
+    }
+    return msg
+  })
+}
+
 async function callAnthropic(
   config: AgentConfig,
   state: ProviderState,
@@ -536,7 +570,7 @@ async function callAnthropic(
   signal?: AbortSignal,
 ): Promise<ModelTurn | { error: string }> {
   const wantStream = onProgress !== undefined
-  const messages = coalesceAnthropicUsers(state.anthropicMessages)
+  const messages = withConversationCacheBreakpoint(coalesceAnthropicUsers(state.anthropicMessages))
   const response = await fetchWithRetry('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     signal: mergedSignal(120_000, signal),

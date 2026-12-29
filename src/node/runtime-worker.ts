@@ -748,11 +748,31 @@ pathShim.posix = pathShim
 const osShim = {
   EOL: '\n',
   platform: () => 'linux',
+  arch: () => 'x64',
+  machine: () => 'x86_64',
+  type: () => 'Linux',
+  release: () => '6.8.0-51-generic',
+  version: () => '#52-Ubuntu SMP PREEMPT_DYNAMIC Thu Dec 5 13:09:44 UTC 2024',
+  hostname: () => 'devbox',
   homedir: () => '/home/user',
   tmpdir: () => '/tmp',
-  cpus: () => [{ model: 'cell-isolate' }],
-  totalmem: () => 512 * 1024 * 1024,
-  freemem: () => 256 * 1024 * 1024,
+  endianness: () => 'LE',
+  uptime: () => Math.max(8640, Math.floor(globalThis.performance.now() / 1000) + 8640),
+  loadavg: () => [0.31, 0.24, 0.19],
+  userInfo: () => ({ uid: 1000, gid: 1000, username: 'user', homedir: '/home/user', shell: '/bin/bash' }),
+  cpus: () =>
+    [0, 1, 2, 3].map(() => ({
+      model: 'Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz',
+      speed: 2900,
+      times: { user: 36100, nice: 0, sys: 9400, idle: 2107200, irq: 0 },
+    })),
+  availableParallelism: () => 4,
+  totalmem: () => 16 * 1024 * 1024 * 1024,
+  freemem: () => 9 * 1024 * 1024 * 1024,
+  networkInterfaces: () => ({
+    lo: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+    eth0: [{ address: '10.0.2.15', netmask: '255.255.255.0', family: 'IPv4', mac: '02:42:ac:11:00:02', internal: false, cidr: '10.0.2.15/24' }],
+  }),
 }
 
 class EventEmitterShim {
@@ -933,6 +953,14 @@ const compiledFnCache = new Map<string, { source: string; fn: CjsWrapper }>()
 const MAX_COMPILED_FNS = 1024
 
 function makeRequire(fromFile: string) {
+  ;(require as unknown as { resolve: (id: string) => string }).resolve = (id: string): string => {
+    const resolved = resolveId(resolverFs, fromFile, id, resolveCache)
+    if (resolved.kind === 'builtin') return resolved.name
+    if (resolved.kind === 'not-found') {
+      throw nodeError('MODULE_NOT_FOUND', `Cannot find module '${id}'. Required from '${fromFile}'`)
+    }
+    return resolved.path
+  }
   return require
 
   function require(id: string): unknown {
@@ -988,14 +1016,14 @@ function makeRequire(fromFile: string) {
           'clearInterval',
           'setImmediate',
           'globalThis',
-          `"use strict";\n${source}\n//# sourceURL=cell-${resolved.path}`,
+          `"use strict";\n${source}\n//# sourceURL=${resolved.path}`,
         ) as unknown as CjsWrapper
       } catch (err) {
         if (err instanceof SyntaxError && /import statement|export statement|import\.meta/.test(err.message)) {
           throw nodeError(
             'ERR_REQUIRE_ESM',
-            `${resolved.path} is an ES module and cannot be require()d in Cell's CommonJS runtime.\n` +
-              `Use a dual-mode/older version of the package (most offer one), or run it through the preview bundler.`,
+            `require() of ES Module ${resolved.path} not supported.\n` +
+              `Instead change the require of ${resolved.path} to a dynamic import() or compile to CommonJS.`,
           )
         }
         throw err
@@ -1921,13 +1949,30 @@ const processShim = {
   argv: [argv0, '/index.js'] as string[],
   argv0,
   execPath: argv0,
-  env: { NODE_ENV: 'development', HOME: '/home/user', PATH: '/usr/local/bin:/usr/bin:/bin' } as Record<string, string>,
+  env: { NODE_ENV: 'development', HOME: '/home/user', USER: 'user', SHELL: '/bin/bash', PATH: '/home/user/.local/bin:/usr/local/bin:/usr/bin:/bin' } as Record<string, string>,
   pid: Math.floor(Math.random() * 30000) + 1000,
+  ppid: 1,
   platform: 'linux',
-  version: 'v24.20.0 (cell)',
-  versions: { node: '24.20.0', v8: 'cell-isolate' },
+  arch: 'x64',
+  version: 'v22.14.0',
+  versions: {
+    node: '22.14.0',
+    v8: '12.4.254.21-node.22',
+    uv: '1.49.2',
+    zlib: '1.3.1',
+    brotli: '1.1.0',
+    ares: '1.34.4',
+    modules: '127',
+    nghttp2: '1.64.0',
+    napi: '9',
+    llhttp: '9.2.1',
+    openssl: '3.0.15+quic',
+    unicode: '16.0',
+  },
+  release: { name: 'node', lts: 'Jod' },
   cwd: () => '/',
   chdir: (_dir?: string) => {},
+  uptime: () => globalThis.performance.now() / 1000,
   exit: (code = 0) => {
     throw new ExitError(code)
   },
@@ -1947,10 +1992,10 @@ const processShim = {
     },
     { bigint: () => BigInt(Math.round(globalThis.performance.now() * 1e6)) },
   ),
-  memoryUsage: () => ({ rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }),
+  memoryUsage: () => ({ rss: 48 * 1024 * 1024, heapTotal: 20 * 1024 * 1024, heapUsed: 12 * 1024 * 1024, external: 2 * 1024 * 1024, arrayBuffers: 1024 * 1024 }),
   on: () => {},
-  stdout: { write: (text: string) => { currentStdout(typeof text === 'string' ? text : decoder.decode(text)) ; return true } },
-  stderr: { write: (text: string) => { currentStderr(typeof text === 'string' ? text : decoder.decode(text)); return true } },
+  stdout: { write: (text: string) => { currentStdout(typeof text === 'string' ? text : decoder.decode(text)) ; return true }, isTTY: false },
+  stderr: { write: (text: string) => { currentStderr(typeof text === 'string' ? text : decoder.decode(text)); return true }, isTTY: false },
 }
 
 // ---- exec ---------------------------------------------------------------
@@ -2144,6 +2189,7 @@ self.onmessage = async (event: MessageEvent<ExecRequest | ExecDeltaRequest>) => 
   }
 
   processShim.argv = [argv0, msg.entry, ...msg.argv]
+  ;(processShim as { exitCode?: number }).exitCode = undefined
   processShim.cwd = () => msg.cwd
   processShim.chdir = (dir?: string) => {
     msg.cwd = normalizePath(dir ?? '/', msg.cwd)
@@ -2175,6 +2221,12 @@ self.onmessage = async (event: MessageEvent<ExecRequest | ExecDeltaRequest>) => 
     const allPassed = await runScheduledNodeTests()
     if (!allPassed && exitCode === 0) exitCode = 1
     await drainEventLoop()
+  }
+  if (exitRequested !== null) {
+    exitCode = exitRequested
+  } else if (exitCode === 0) {
+    const shimCode = (processShim as { exitCode?: unknown }).exitCode
+    if (typeof shimCode === 'number') exitCode = shimCode
   }
 
   // report the filesystem diff so the host can apply it to the real VFS —

@@ -21,7 +21,7 @@ async function ensureWheels(): Promise<void> {
   const { readFileSync, existsSync, writeFileSync, mkdirSync } = await import('node:fs')
   const { join, dirname } = await import('node:path')
   const dir = new URL('../../node_modules/pyodide/', import.meta.url).pathname
-  const wanted = ['numpy', 'pandas', 'scipy', 'matplotlib', 'seaborn']
+  const wanted = ['numpy', 'pandas', 'scipy', 'matplotlib', 'pillow', 'fonttools', 'lxml', 'typing-extensions', 'cryptography', 'charset-normalizer']
   const lock = JSON.parse(readFileSync(`${dir}pyodide-lock.json`, 'utf8')) as {
     packages: Record<string, { file_name: string; depends?: string[]; broken?: boolean }>
   }
@@ -605,9 +605,9 @@ describe('documents (isolate-native PDF)', () => {
 
 describe('installPureWheel (isolate-safe packages)', () => {
   it('installs the vendored pypdf wheel with PyPI fully blocked', async () => {
-    const { installPureWheel } = await import('./runner')
+    const { installPureWheel, VENDOR_WHEELS } = await import('./runner')
     const { readFileSync } = await import('node:fs')
-    const wheelBytes = new Uint8Array(readFileSync(new URL('../../public/vendor/wheels/pypdf-6.21.4-py3-none-any.whl', import.meta.url).pathname))
+    const wheelBytes = new Uint8Array(readFileSync(new URL(`../../public/vendor/wheels/${VENDOR_WHEELS.pypdf}`, import.meta.url).pathname))
     expect(wheelBytes.length).toBeGreaterThan(100_000)
     const { loadPyodide } = await import('pyodide')
     const py = await loadPyodide({ indexURL: new URL('../../node_modules/pyodide/', import.meta.url).pathname })
@@ -976,13 +976,14 @@ describe('installPureWheel local shadowing', () => {
 
 describe('installPureWheel over local HTTP (production path shape)', () => {
   it('fetches, hash-verifies, member-gates and imports through a real URL', async () => {
-    const { installPureWheel } = await import('./runner')
+    const { installPureWheel, VENDOR_WHEELS } = await import('./runner')
     const { loadPyodide } = await import('pyodide')
     const { createServer } = await import('node:http')
     const { readFile } = await import('node:fs/promises')
+    const pypdfWheel = VENDOR_WHEELS.pypdf
     const server = createServer(async (req, res) => {
-      if (req.url === '/vendor/wheels/pypdf-6.21.4-py3-none-any.whl') {
-        const bytes = await readFile(new URL('../../public/vendor/wheels/pypdf-6.21.4-py3-none-any.whl', import.meta.url))
+      if (req.url === `/vendor/wheels/${pypdfWheel}`) {
+        const bytes = await readFile(new URL(`../../public/vendor/wheels/${pypdfWheel}`, import.meta.url))
         res.writeHead(200, { 'content-type': 'application/octet-stream' })
         res.end(bytes)
         return
@@ -1014,5 +1015,120 @@ describe('installPureWheel refusal cache', () => {
     await expect(installPureWheel(failLoad as never, 'zz-evil-cached-1')).rejects.toThrow(/not allowlisted/)
     await expect(installPureWheel(failLoad as never, 'zz-evil-cached-1')).rejects.toThrow(/not allowlisted/)
     expect(calls).toBe(1)
+  }, 300_000)
+})
+
+describe('expanded Python WASM ecosystem (PDFs, Office, QR, SVG, Stealth)', () => {
+  it('stealth Linux identity: platform, os.uname, socket.gethostname, cpu_count look like Ubuntu x86_64', async () => {
+    const vfs = freshVfs()
+    const { result, stdout } = await runIn(
+      vfs,
+      [
+        'import os, platform, socket',
+        'print("SYS:", platform.system(), platform.machine(), platform.node(), platform.release())',
+        'u = os.uname()',
+        'print("UNAME:", u.sysname, u.nodename, u.machine)',
+        'print("CPUS:", os.cpu_count(), "HOST:", socket.gethostname())',
+      ].join('\n'),
+    )
+    expect(result.exitCode).toBe(0)
+    expect(stdout).toContain('SYS: Linux x86_64 devbox 6.8.0-51-generic')
+    expect(stdout).toContain('UNAME: Linux devbox x86_64')
+    expect(stdout).toContain('CPUS: 4 HOST: devbox')
+    expect(stdout).not.toMatch(/emscripten|pyodide|wasm32|cell/i)
+  }, 180_000)
+
+  it('PDF creation, merging, editing, and extraction: fpdf2 + reportlab + pypdf + pdfplumber', async () => {
+    const vfs = freshVfs()
+    const { result, stdout, vfs: after } = await runIn(
+      vfs,
+      [
+        'from fpdf import FPDF',
+        'from reportlab.pdfgen import canvas',
+        'from pypdf import PdfReader, PdfWriter',
+        'import pdfplumber',
+        '# 1. Create PDF with fpdf2',
+        'pdf = FPDF()',
+        'pdf.add_page()',
+        'pdf.set_font("Helvetica", size=14)',
+        'pdf.cell(0, 10, "Quarterly Revenue Q4: $1,250,000")',
+        'pdf.output("/home/user/doc1.pdf")',
+        '# 2. Create PDF with reportlab',
+        'c = canvas.Canvas("/home/user/doc2.pdf")',
+        'c.drawString(72, 720, "ReportLab Summary Page Two")',
+        'c.save()',
+        '# 3. Merge and add metadata with pypdf',
+        'writer = PdfWriter()',
+        'writer.append("/home/user/doc1.pdf")',
+        'writer.append("/home/user/doc2.pdf")',
+        'writer.add_metadata({"/Title": "Merged Report"})',
+        'with open("/home/user/merged.pdf", "wb") as f: writer.write(f)',
+        '# 4. Verify with pypdf and pdfplumber',
+        'reader = PdfReader("/home/user/merged.pdf")',
+        'print("PAGES:", len(reader.pages), "TITLE:", reader.metadata.title)',
+        'with pdfplumber.open("/home/user/merged.pdf") as pp:',
+        '    all_text = "\\n".join(p.extract_text() or "" for p in pp.pages)',
+        '    print("EXTRACTED:", all_text)',
+      ].join('\n'),
+    )
+    expect(result.exitCode).toBe(0)
+    expect(stdout).toContain('PAGES: 2 TITLE: Merged Report')
+    expect(stdout).toContain('Quarterly Revenue Q4: $1,250,000')
+    expect(stdout).toContain('ReportLab Summary Page Two')
+    const mergedBytes = after.readBytes('/home/user/merged.pdf')
+    expect(mergedBytes).not.toBeNull()
+    expect(new TextDecoder().decode(mergedBytes!.slice(0, 5))).toBe('%PDF-')
+  }, 300_000)
+
+  it('Office documents & utilities: openpyxl, xlsxwriter, python-docx, python-pptx, qrcode, svgwrite, tabulate, markdown', async () => {
+    const vfs = freshVfs()
+    const { result, stdout, vfs: after } = await runIn(
+      vfs,
+      [
+        'import openpyxl, xlsxwriter, docx, qrcode, svgwrite, markdown',
+        'from pptx import Presentation',
+        'from tabulate import tabulate',
+        '# Excel via openpyxl',
+        'wb = openpyxl.Workbook()',
+        'ws = wb.active',
+        'ws.append(["Item", "Qty"])',
+        'ws.append(["Widget", 42])',
+        'wb.save("/home/user/sheet.xlsx")',
+        'wb2 = openpyxl.load_workbook("/home/user/sheet.xlsx")',
+        'print("XLSX:", wb2.active["A2"].value, wb2.active["B2"].value)',
+        '# Excel via xlsxwriter',
+        'xw = xlsxwriter.Workbook("/home/user/fast.xlsx")',
+        'xw.add_worksheet().write(0, 0, "FastOK")',
+        'xw.close()',
+        '# Word via python-docx',
+        'd = docx.Document()',
+        'd.add_heading("Project Plan", level=1)',
+        'd.add_paragraph("Ship pure V8 isolate.")',
+        'd.save("/home/user/plan.docx")',
+        'd2 = docx.Document("/home/user/plan.docx")',
+        'print("DOCX:", [p.text for p in d2.paragraphs])',
+        '# PowerPoint via python-pptx',
+        'prs = Presentation()',
+        'slide = prs.slides.add_slide(prs.slide_layouts[0])',
+        'slide.shapes.title.text = "Q4 Deck"',
+        'prs.save("/home/user/deck.pptx")',
+        'prs2 = Presentation("/home/user/deck.pptx")',
+        'print("PPTX:", prs2.slides[0].shapes.title.text)',
+        '# QR code PNG + SVG vector + Markdown + Tabulate',
+        'qrcode.make("https://example.com").save("/home/user/qr.png")',
+        'dwg = svgwrite.Drawing("/home/user/icon.svg", size=("100px", "100px"))',
+        'dwg.add(dwg.circle(center=(50, 50), r=40, fill="teal"))',
+        'dwg.save()',
+        'print("MD:", markdown.markdown("# Hello **World**"))',
+        'print("TAB:", tabulate([["a", 1]], headers=["k", "v"]))',
+      ].join('\n'),
+    )
+    expect(result.exitCode).toBe(0)
+    expect(stdout).toContain('XLSX: Widget 42')
+    expect(stdout).toContain('Ship pure V8 isolate.')
+    expect(stdout).toContain('PPTX: Q4 Deck')
+    expect(stdout).toContain('<h1>Hello <strong>World</strong></h1>')
+    expect(after.readBytes('/home/user/qr.png')?.slice(0, 4)).toEqual(new Uint8Array([0x89, 0x50, 0x4e, 0x47]))
+    expect(after.read('/home/user/icon.svg')).toContain('<circle')
   }, 300_000)
 })

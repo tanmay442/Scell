@@ -5,6 +5,7 @@ import type { Vfs, VfsFileMap } from '../vfs/types'
 import { vfsPath } from '../vfs/types'
 import { createShell, type Shell } from '../shell/shell'
 import { runAgent } from '../shell/commands/agent'
+import { loadSchedules, dueSchedules, markScheduleRan } from '../shell/commands/agent-schedule'
 import type { TokenUsage } from '../shell/commands/agent-providers'
 import { runApiFunction } from '../preview/run-api'
 
@@ -105,6 +106,9 @@ export function createIsolateServer(opts: IsolateServerOptions = {}): IsolateSer
         files: vfs.listAllFiles().length,
         revision: vfs.revision ? vfs.revision() : 0,
         checkpoints: checkpoints.list().length,
+        memory: vfs.memoryStats ? vfs.memoryStats() : undefined,
+        checkpointMemory: checkpoints.memoryStats(),
+        schedules: loadSchedules(vfs).length,
       })
     }
 
@@ -164,6 +168,48 @@ export function createIsolateServer(opts: IsolateServerOptions = {}): IsolateSer
           const res = importSlab(slab)
           return jsonResponse({ ok: true, ...res })
         }
+      }
+
+      if (method === 'POST' && pathname === '/vfs/compact') {
+        const freedBytes = vfs.compactMemory ? vfs.compactMemory() : 0
+        return jsonResponse({
+          ok: true,
+          freedBytes,
+          memory: vfs.memoryStats ? vfs.memoryStats() : undefined,
+          checkpointMemory: checkpoints.memoryStats(),
+        })
+      }
+
+      // ---- Cron schedules ----
+      if (method === 'GET' && pathname === '/schedules') {
+        return jsonResponse({ schedules: loadSchedules(vfs) })
+      }
+      if (method === 'POST' && pathname === '/schedules/tick') {
+        const body = (await request.json().catch(() => ({}))) as { nowMs?: number; execute?: boolean }
+        const nowMs = typeof body.nowMs === 'number' ? body.nowMs : Date.now()
+        const due = dueSchedules(vfs, nowMs)
+        const results: Array<{ id: string; name: string; nextRunAt: string | null; ran: boolean; exitCode?: number }> = []
+        for (const item of due) {
+          let exitCode: number | undefined
+          if (body.execute === true) {
+            const run = await runAgent(vfs, [item.task], {
+              cwd: '/home/user',
+              shell,
+              checkpoints,
+              egressPolicy: opts.egressPolicy,
+            })
+            exitCode = run.exitCode
+          }
+          const updated = markScheduleRan(vfs, item.id, nowMs)
+          results.push({
+            id: item.id,
+            name: item.name,
+            nextRunAt: updated?.nextRunAt ?? null,
+            ran: body.execute === true,
+            ...(exitCode !== undefined ? { exitCode } : {}),
+          })
+        }
+        return jsonResponse({ ok: true, due: due.length, results })
       }
 
       // ---- Checkpoints ----

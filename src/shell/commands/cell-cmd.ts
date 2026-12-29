@@ -6,6 +6,7 @@ import { runAgent } from './agent'
 import { vfsPath } from '../../vfs/types'
 import { isProtectedPath } from '../../vfs/protected-paths'
 import { tarFiles, untar } from './untar'
+import { syncWorkspaceToS3, loadDeltaFromS3, compactS3Workspace } from '../../vfs/s3-sync'
 import type { CommandResult } from './npm'
 import type { ShellLike } from './shell-types'
 import { platform } from '../../platform'
@@ -161,16 +162,46 @@ export async function cellCommand(vfs: Vfs, args: string[], opts: { cwd: string;
     const paths = vfs.listAllFiles()
     let total = 0
     for (const path of paths) total += vfs.stat(path)?.size ?? 0
+    const mem = vfs.memoryStats?.()
     const lines = [
       `workspace: ${paths.length} files, ${(total / 1024).toFixed(1)} KB`,
+      ...(mem ? [`memory: text ${(mem.textBytes / 1024).toFixed(1)} KB, binary ${(mem.binaryBytes / 1024).toFixed(1)} KB, cache ${(mem.cachedBytes / 1024).toFixed(1)} KB`] : []),
       `storage: ${'config' in configured ? `${configured.config.bucket} @ ${configured.config.endpoint}` : 'not configured'}`,
-      'persistence: IndexedDB (this browser) + snapshots above',
+      'persistence: IndexedDB (incremental) + S3 content-addressed delta sync (`cell sync` / `cell compact`)',
     ]
     return { stdout: `${lines.join('\n')}\n`, stderr: '', exitCode: 0 }
   }
 
-  if ((sub === 'save' || sub === 'push' || sub === 'load' || sub === 'pull' || sub === 'restore') && opts.protectedCaller) {
-    return { stdout: '', stderr: 'cell: save/load are refused from agent shells — snapshots are a human action\n', exitCode: 1 }
+  if ((sub === 'save' || sub === 'push' || sub === 'sync' || sub === 'compact' || sub === 'load' || sub === 'pull' || sub === 'restore') && opts.protectedCaller) {
+    return { stdout: '', stderr: 'cell: save/load/sync are refused from agent shells — snapshots are a human action\n', exitCode: 1 }
+  }
+
+  if (sub === 'sync' || (sub === 'save' && args.includes('--delta'))) {
+    const configured = readConfig(vfs)
+    if ('error' in configured) return { stdout: '', stderr: configured.error, exitCode: 1 }
+    const res = await syncWorkspaceToS3(vfs, configured.config)
+    if ('error' in res) return { stdout: '', stderr: `cell sync: ${res.error}\n`, exitCode: 1 }
+    if (res.unchanged) {
+      return { stdout: `already up to date — 0 S3 PUTs, 0 B transferred (${res.reusedFiles} files unchanged, ${res.packCount} packs)\n`, stderr: '', exitCode: 0 }
+    }
+    const hint = res.packCount > 10 ? ' (tip: run `cell compact` to squash packs & prune old objects)' : ''
+    return {
+      stdout: `synced ${res.manifestKey} (${(res.uploadedBytes / 1024).toFixed(1)} KB across ${res.putCount} PUT${res.putCount === 1 ? '' : 's'}, ${res.changedFiles} changed, ${res.reusedFiles} reused, ${res.deletedFiles} deleted, ${res.bandwidthSavedPct}% bandwidth saved)${hint}\n`,
+      stderr: '',
+      exitCode: 0,
+    }
+  }
+
+  if (sub === 'compact') {
+    const configured = readConfig(vfs)
+    if ('error' in configured) return { stdout: '', stderr: configured.error, exitCode: 1 }
+    const res = await compactS3Workspace(vfs, configured.config)
+    if ('error' in res) return { stdout: '', stderr: `cell compact: ${res.error}\n`, exitCode: 1 }
+    return {
+      stdout: `compacted ${res.files} files into ${res.packKey} (${(res.packedBytes / 1024).toFixed(1)} KB); pruned ${res.deletedObjects} obsolete S3 objects\n`,
+      stderr: '',
+      exitCode: 0,
+    }
   }
 
   if (sub === 'save' || sub === 'push') {
@@ -216,6 +247,15 @@ export async function cellCommand(vfs: Vfs, args: string[], opts: { cwd: string;
       : args[1]
     if (!name || !listed.names.includes(name)) {
       return { stdout: '', stderr: `cell: no such snapshot — run \`cell list\` (${listed.names.length} available)\n`, exitCode: 1 }
+    }
+    if (name.endsWith('.json.gz') && name.includes('manifests/')) {
+      const loaded = await loadDeltaFromS3(vfs, configured.config, name)
+      if ('error' in loaded) return { stdout: '', stderr: `cell: load failed: ${loaded.error}\n`, exitCode: 1 }
+      return {
+        stdout: `restored ${loaded.manifestKey} — ${loaded.files} files (${(loaded.bytes / 1024).toFixed(1)} KB; ${loaded.packsFetched} packs fetched, ${loaded.packsFromCache} cached, ${(loaded.downloadedBytes / 1024).toFixed(1)} KB downloaded).\n`,
+        stderr: '',
+        exitCode: 0,
+      }
     }
     const response = await s3Fetch(configured.config, 'GET', name)
     if (!response.ok) {

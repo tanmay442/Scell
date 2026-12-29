@@ -230,37 +230,50 @@ function sidecarFor(metaVfs: Vfs): SharedSidecar {
 }
 
 export class VfsBackedFs implements IFileSystem {
-  private sysDirs = new Set<string>(['/', '/tmp', '/dev', '/dev/null', '/proc', '/etc', '/home'])
+  private sysDirs = new Set<string>(['/', '/tmp', '/dev', '/dev/null', '/proc', '/proc/self', '/proc/1', '/proc/sys', '/proc/sys/kernel', '/etc', '/home', '/var', '/var/log', '/run', '/sys', '/sys/fs', '/sys/fs/cgroup', '/usr/local', '/usr/local/bin'])
   private sysFiles = new Map<string, string>([
-    // system identity: agents (and packages) read these to place themselves
+    // system identity: standard Ubuntu 24.04.2 LTS x86_64 workstation
     ['/etc/os-release', [
-      'PRETTY_NAME="Cell Linux 1.0 (x86_64)"',
-      'NAME="Cell Linux"',
-      'VERSION_ID="1.0"',
-      'VERSION="1.0 (x86_64)"',
-      'VERSION_CODENAME=cell',
-      'ID=cell',
+      'PRETTY_NAME="Ubuntu 24.04.2 LTS"',
+      'NAME="Ubuntu"',
+      'VERSION_ID="24.04"',
+      'VERSION="24.04.2 LTS (Noble Numbat)"',
+      'VERSION_CODENAME=noble',
+      'ID=ubuntu',
       'ID_LIKE=debian',
-      'HOME_URL="https://cell.local"',
-      'SUPPORT_URL="https://cell.local/support"',
-      'BUG_REPORT_URL="https://cell.local/bugs"',
+      'HOME_URL="https://www.ubuntu.com/"',
+      'SUPPORT_URL="https://help.ubuntu.com/"',
+      'BUG_REPORT_URL="https://bugs.launchpad.net/ubuntu/"',
+      'PRIVACY_POLICY_URL="https://www.ubuntu.com/legal/terms-and-policies/privacy-policy"',
+      'UBUNTU_CODENAME=noble',
       '',
     ].join('\n')],
-    ['/etc/hostname', 'cell\n'],
-    ['/etc/hosts', '127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost\n'],
-    ['/etc/passwd', 'root:x:0:0:root:/root:/bin/bash\nuser:x:1000:1000:user:/home/user:/bin/bash\n'],
-    ['/etc/group', 'root:x:0:\nuser:x:1000:\nsudo:x:27:user\ndocker:x:999:user\n'],
-    ['/etc/resolv.conf', 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n'],
-    ['/proc/version', 'Linux version 6.8.0-cell (cell@cell) (gcc 13.2.0) #1 SMP PREEMPT_DYNAMIC\n'],
+    ['/etc/lsb-release', [
+      'DISTRIB_ID=Ubuntu',
+      'DISTRIB_RELEASE=24.04',
+      'DISTRIB_CODENAME=noble',
+      'DISTRIB_DESCRIPTION="Ubuntu 24.04.2 LTS"',
+      '',
+    ].join('\n')],
+    ['/etc/hostname', 'devbox\n'],
+    ['/etc/hosts', '127.0.0.1\tlocalhost\n127.0.1.1\tdevbox\n::1\tlocalhost ip6-localhost ip6-loopback\n'],
+    ['/etc/passwd', 'root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\nwww-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\nuser:x:1000:1000:User,,,:/home/user:/bin/bash\n'],
+    ['/etc/group', 'root:x:0:\nsudo:x:27:user\nuser:x:1000:\ndocker:x:999:user\n'],
+    ['/etc/resolv.conf', 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions edns0 trust-ad\n'],
+    ['/etc/shells', '/bin/sh\n/usr/bin/sh\n/bin/bash\n/usr/bin/bash\n/bin/dash\n'],
+    ['/etc/timezone', 'Etc/UTC\n'],
+    ['/etc/debian_version', 'trixie/sid\n'],
+    ['/etc/issue', 'Ubuntu 24.04.2 LTS \\n \\l\n\n'],
+    ['/proc/version', 'Linux version 6.8.0-51-generic (buildd@lcy02-amd64-042) (x86_64-linux-gnu-gcc-13 (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #52-Ubuntu SMP PREEMPT_DYNAMIC Thu Dec 5 13:09:44 UTC 2024\n'],
     ['/proc/loadavg', '0.31 0.24 0.19 1/412 8301\n'],
     ['/proc/self/cmdline', '/bin/bash\n'],
-    ['/proc/1/cmdline', '/bin/bash\n'],
-    ['/proc/mounts', '/dev/sda1 / ext4 rw,relatime 0 0\nproc /proc proc rw,nosuid,nodev,noexec 0 0\ntmpfs /run tmpfs rw,nosuid 0 0\n'],
-    ['/proc/1/cgroup', '0::/init\n'],
+    ['/proc/self/status', 'Name:\tbash\nState:\tR (running)\nPid:\t1042\nPPid:\t1\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nVmRSS:\t   10240 kB\nThreads:\t1\n'],
+    ['/proc/1/cmdline', '/sbin/init\n'],
+    ['/proc/mounts', '/dev/sda1 / ext4 rw,relatime,errors=remount-ro 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\nsysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\ntmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime 0 0\ntmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0\n'],
+    ['/proc/1/cgroup', '0::/init.scope\n'],
+    ['/proc/sys/kernel/hostname', 'devbox\n'],
+    ['/proc/stat', 'cpu  14281 0 3812 842910 214 0 118 0 0 0\ncpu0 3610 0 940 210720 55 0 31 0 0 0\ncpu1 3521 0 960 210810 52 0 29 0 0 0\ncpu2 3590 0 950 210680 54 0 28 0 0 0\ncpu3 3560 0 962 210700 53 0 30 0 0 0\nprocesses 8301\nprocs_running 1\nprocs_blocked 0\n'],
     ['/sys/fs/cgroup/memory.max', '17179869184\n'],
-    ['/etc/debian_version', '12.7\n'],
-    ['/etc/issue', 'Cell Linux 1.0 \\n \\l\n\n'],
-
     ['/proc/uptime', '8640.00 31200.00\n'],
     ['/proc/meminfo', [
       'MemTotal:       16254912 kB',
@@ -272,18 +285,28 @@ export class VfsBackedFs implements IFileSystem {
       'SwapFree:        2097152 kB',
       '',
     ].join('\n')],
-    ['/proc/cpuinfo', [
-      'processor\t: 0',
-      'vendor_id\t: CellV8',
-      'model name\t: Virtual V8 Isolate @ 3.2GHz',
-      'flags\t\t: fpu sse sse2 avx2',
+    ['/proc/cpuinfo', [0, 1, 2, 3].map((id) => [
+      `processor\t: ${id}`,
+      'vendor_id\t: GenuineIntel',
+      'cpu family\t: 6',
+      'model\t\t: 106',
+      'model name\t: Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz',
+      'stepping\t: 6',
+      'cpu MHz\t\t: 2900.000',
+      'cache size\t: 55296 KB',
+      'cpu cores\t: 4',
+      'flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc avx avx2 fma aes pclmulqdq',
       '',
-      'processor\t: 1',
-      'vendor_id\t: CellV8',
-      'model name\t: Virtual V8 Isolate @ 3.2GHz',
-      'flags\t\t: fpu sse sse2 avx2',
-      '',
-    ].join('\n')],
+    ].join('\n')).join('\n')],
+    ['/usr/local/bin/node', '#!/usr/bin/env sh\n# Node.js v22.14.0 runtime\n'],
+    ['/usr/local/bin/npm', '#!/usr/bin/env node\n// npm v10.9.5 CLI\n'],
+    ['/usr/local/bin/npx', '#!/usr/bin/env node\n// npx v10.9.5 CLI\n'],
+    ['/usr/local/bin/pnpm', '#!/usr/bin/env node\n// pnpm CLI\n'],
+    ['/usr/local/bin/tsc', '#!/usr/bin/env node\n// TypeScript compiler CLI\n'],
+    ['/usr/local/bin/tsx', '#!/usr/bin/env node\n// tsx TypeScript runner\n'],
+    ['/usr/local/bin/esbuild', '#!/usr/bin/env node\n// esbuild bundler\n'],
+    ['/usr/local/bin/vite', '#!/usr/bin/env node\n// Vite bundler & dev server\n'],
+    ['/usr/local/bin/vitest', '#!/usr/bin/env node\n// Vitest test runner\n'],
   ])
   private mtimes = new Map<string, Date>()
   private sidecar: SharedSidecar
@@ -291,6 +314,10 @@ export class VfsBackedFs implements IFileSystem {
   /** this fs sits on a protected (agent) Vfs: sidecar writes into
    * protected paths are refused, and protected link names stay hidden */
   private fsProtected: boolean
+  /** Traverse-only ancestor directories leading to a capability-scoped root
+   * (e.g. /home, /home/user, /home/user/threads): stat() reports mode 0o711
+   * directory so `cd` into the scoped workspace works without exposing sibling listings. */
+  private traverseAncestors: Set<string> | null
 
   constructor(private vfs: Vfs, metaVfs?: Vfs) {
     // symlink/mode state is shared by every shell on the same Vfs and
@@ -301,6 +328,10 @@ export class VfsBackedFs implements IFileSystem {
     // omitted, a wrapped Vfs is detected via its __cellRawVfs marker.
     const markedRaw = (vfs as unknown as { __cellRawVfs?: Vfs }).__cellRawVfs
     this.fsProtected = markedRaw !== undefined
+    this.traverseAncestors =
+      (vfs as unknown as { __cellScopeAncestors?: Set<string> }).__cellScopeAncestors ??
+      (markedRaw as unknown as { __cellScopeAncestors?: Set<string> } | undefined)?.__cellScopeAncestors ??
+      null
     this.sidecar = sidecarFor(metaVfs ?? markedRaw ?? vfs)
   }
 
@@ -515,12 +546,19 @@ export class VfsBackedFs implements IFileSystem {
   async exists(path: string): Promise<boolean> {
     const z = this.locate(this.followSymlink(path))
     if (z.zone === 'devnull') return true
-    if (z.zone === 'vfs') return this.vfs.exists(z.vpath)
+    if (z.zone === 'vfs') {
+      if (this.traverseAncestors?.has(z.vpath)) return true
+      return this.vfs.exists(z.vpath)
+    }
     return this.sysGet(z.spath) !== null
   }
 
   async stat(path: string): Promise<FsStat> {
     if (this.symlinks.size === 0 && path.charCodeAt(0) === 47 && !isSysPath(path) && path !== '/dev/null') {
+      const np = isAlreadyNormalized(path) ? path : normalize(path)
+      if (this.traverseAncestors?.has(np)) {
+        return { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o711, size: 0, mtime: new Date(0) }
+      }
       const s = this.vfs.stat(path)
       if (!s) throw new Error(`ENOENT: no such file or directory '${path}'`)
       const isFile = s.type === 'file'
@@ -528,9 +566,9 @@ export class VfsBackedFs implements IFileSystem {
         isFile,
         isDirectory: !isFile,
         isSymbolicLink: false,
-        mode: this.modes.size === 0 ? (isFile ? FILE_MODE : DIR_MODE) : (this.modes.get(normalize(path)) ?? (isFile ? FILE_MODE : DIR_MODE)),
+        mode: this.modes.size === 0 ? (isFile ? FILE_MODE : DIR_MODE) : (this.modes.get(np) ?? (isFile ? FILE_MODE : DIR_MODE)),
         size: s.size,
-        mtime: this.mtimes.size === 0 ? new Date(s.mtime) : (this.mtimes.get(normalize(path)) ?? new Date(s.mtime)),
+        mtime: this.mtimes.size === 0 ? new Date(s.mtime) : (this.mtimes.get(np) ?? new Date(s.mtime)),
       }
     }
     const z = this.locate(this.followSymlink(path))
@@ -538,6 +576,9 @@ export class VfsBackedFs implements IFileSystem {
       return { isFile: true, isDirectory: false, isSymbolicLink: false, mode: 0o666, size: 0, mtime: new Date() }
     }
     if (z.zone === 'vfs') {
+      if (this.traverseAncestors?.has(z.vpath)) {
+        return { isFile: false, isDirectory: true, isSymbolicLink: false, mode: 0o711, size: 0, mtime: new Date(0) }
+      }
       const s = this.vfs.stat(z.vpath)
       if (!s) throw new Error(`ENOENT: no such file or directory '${path}'`)
       const np = this.modes.size > 0 || this.mtimes.size > 0 ? normalize(path) : ''

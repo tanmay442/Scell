@@ -1,28 +1,31 @@
 /**
  * File references in assistant text. The agent links artifacts with
- * [label](cell-file:/abs/path); bare absolute/relative paths and
- * inline-code filenames that resolve to real files are linkified too.
- * Everything unresolved stays plain markdown.
+ * [label](cell-file:/abs/path) or inline images ![alt](path); bare
+ * absolute/relative paths and inline-code filenames that resolve to
+ * real files are linkified too. Everything unresolved stays plain markdown.
  */
 
 export type FileRefPart =
   | { kind: 'md'; text: string }
   | { kind: 'file'; path: string; label: string }
+  | { kind: 'image'; path: string; label: string }
 
 const FILE_EXTENSIONS = 'png|jpe?g|gif|webp|svg|bmp|ico|html?|txt|md|markdown|json|csv|tsv|pdf|py|jsx?|tsx?|css'
 
 /**
  * candidates, in priority order:
- *  1. [label](cell-file:path) — explicit agent-made link
- *  2. /abs/path.ext or ~/path.ext
- *  3. relative/path.ext (contains a slash)
- *  4. `bare-name.ext` in inline code
+ *  1. ![alt](path) — markdown image referencing a local VFS image file
+ *  2. [label](cell-file:path) — explicit agent-made link
+ *  3. /abs/path.ext or ~/path.ext
+ *  4. relative/path.ext (contains a slash)
+ *  5. `bare-name.ext` in inline code
  * resolve() maps a candidate to a real absolute path or null; only
- * resolved candidates become links (candidate 1 always links — the
+ * resolved candidates become links (candidate 2 always links — the
  * agent asserted the file exists; preview reports if it is gone).
  */
 const CANDIDATE = new RegExp(
-  `\\[([^\\]\\n]{1,80})\\]\\(cell-file:([^)\\s]+)\\)` +
+  `!\\[([^\\]\\n]{0,120})\\]\\(([^)\\s]+)\\)` +
+  `|\\[([^\\]\\n]{1,80})\\]\\(cell-file:([^)\\s]+)\\)` +
   `|(\\/(?:home|tmp)\\/[^\\s()'"<>\\[\\]]+?\\.(?:${FILE_EXTENSIONS}))\\b` +
   `|(~\\/[^\\s()'"<>\\[\\]]+?\\.(?:${FILE_EXTENSIONS}))\\b` +
   `|((?:[\\w.-]+\\/)+[\\w.-]+\\.(?:${FILE_EXTENSIONS}))\\b` +
@@ -35,7 +38,17 @@ export function splitFileRefs(text: string, resolve: (candidate: string) => stri
   let last = 0
   for (const match of text.matchAll(CANDIDATE)) {
     const index = match.index ?? 0
-    const [whole, linkLabel, linkPath, absPath, tildePath, relPath, codeName] = match
+    const [whole, imgAlt, imgPath, linkLabel, linkPath, absPath, tildePath, relPath, codeName] = match
+    if (imgPath !== undefined) {
+      if (/^https?:\/\//i.test(imgPath) || imgPath.startsWith('data:')) continue
+      const cleanImgPath = imgPath.replace(/^cell-file:/i, '')
+      const resolved = resolve(cleanImgPath)
+      if (resolved === null || fileKind(resolved) !== 'image') continue
+      if (index > last) parts.push({ kind: 'md', text: text.slice(last, index) })
+      parts.push({ kind: 'image', path: resolved, label: imgAlt || resolved.split('/').pop() || 'image' })
+      last = index + whole.length
+      continue
+    }
     let candidate: string | null = null
     let label: string | null = null
     let explicit = false

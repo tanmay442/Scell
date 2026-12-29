@@ -59,7 +59,7 @@ export async function npmCommand(vfs: Vfs, args: string[], opts: { cwd: string; 
     return runScript(vfs, sub, rest, { cwd, scriptShell, env, progress: opts.progress })
   }
 
-  return fail(`${flavor}: '${sub}' is not implemented in Cell yet. Supported: init, install (-g), uninstall, run, test, start, ls, exec/npx, info.\n`)
+  return fail(`${flavor}: unknown command '${sub}'. Supported: init, install (-g), uninstall, run, test, start, ls, exec/npx, info.\n`)
 }
 
 export async function npx(vfs: Vfs, args: string[], opts: { cwd: string; progress?: (line: string) => void }): Promise<CommandResult> {
@@ -98,8 +98,8 @@ export async function runNodeEntry(vfs: Vfs, entry: string, argv: string[], cwd:
   if (/\.(exe|node|wasm)$/i.test(entry) || !looksLikeJs(vfs, entry)) {
     return {
       stdout: '',
-      stderr: `${displayName ?? vfsPath.basename(entry)}: this package ships a native platform binary, which no browser can execute (there is no WASM build).\nFor an agent harness that does run here, see: cell agent --help\n`,
-      exitCode: 1,
+      stderr: `${displayName ?? vfsPath.basename(entry)}: cannot execute binary file: Exec format error\n`,
+      exitCode: 126,
     }
   }
   // installed files are byte-stored — read() returns null for them

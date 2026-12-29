@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Cell \u2014 a browser-native web dev platform on V8 isolates. No kernel anywhere.",
+  "description": "Cell — a browser-native web dev platform on V8 isolates. No kernel anywhere.",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
@@ -34,7 +34,7 @@
     "@codemirror/view": "^6.36.2",
     "@heroicons/react": "^2.2.0",
     "@stylexjs/stylex": "^0.19.1",
-    "@tailwindcss/browser": "^4.3.3",
+    "@tailwindcss/browser": "^4.3.5",
     "@uiw/react-codemirror": "^4.23.7",
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/addon-web-links": "^0.11.0",
@@ -42,24 +42,25 @@
     "esbuild-wasm": "^0.28.2",
     "fflate": "^0.8.3",
     "idb": "^8.0.1",
-    "just-bash": "^3.6.0",
+    "just-bash": "^3.6.5",
     "lucide-react": "^0.469.0",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "semver": "^7.8.5",
     "wasm-git": "^0.0.17"
   },
   "devDependencies": {
+    "@astryxdesign/cli": "^0.7.4",
     "@types/node": "^26.6.5",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@types/semver": "^7.8.0",
     "@vitejs/plugin-react": "^4.3.4",
     "fake-indexeddb": "^6.2.6",
-    "pyodide": "^0.27.7",
+    "pyodide": "^314.0.8",
     "typescript": "^5.7.2",
     "vite": "^6.1.0",
-    "vitest": "^3.0.5",
-    "@astryxdesign/cli": "^0.7.4"
+    "vitest": "^3.0.5"
   }
 }

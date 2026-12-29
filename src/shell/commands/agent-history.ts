@@ -13,13 +13,11 @@ export function historySessionCount(vfs: Vfs): number {
 }
 
 /**
- * Per-VFS incremental parsed-document cache:
- * - Reads, parses JSON, joins turns, and lowercases each session at most ONCE
- *   per `(size, mtime)` — distinct queries never re-read or re-JSON.parse
- *   unchanged sessions
- * - Tracks `vfs.revision()` to skip directory listing and 200 `stat()` calls
- *   when nothing in the VFS has mutated since the last search
- * - Searches cached `lower` strings directly using V8's SIMD `indexOf`
+ * Per-VFS incremental BM25 inverted/term-frequency cache:
+ * - Parses & tokenizes each session at most ONCE per `(size, mtime)`
+ * - Tracks `vfs.revision()` to skip directory listing & 200 `stat()` calls on cache hit
+ * - Scores matches with BM25 (k1=1.5, b=0.75) + title weighting (3x) + recency boost
+ *   + exact phrase/substring fallback for code symbols & file paths!
  */
 interface IndexedSession {
   size: number
@@ -28,9 +26,13 @@ interface IndexedSession {
   corrupt: boolean
   id: string
   title: string | null
+  titleLower: string
   startedAt: string | null
+  startedAtMs: number
   haystack: string
   lower: string
+  tokenCounts: Map<string, number>
+  docLen: number
 }
 
 interface VfsHistoryCache {
@@ -38,14 +40,20 @@ interface VfsHistoryCache {
   lastRev: number
   activeDocs: IndexedSession[]
   activeSkippedBig: number
+  avgDocLen: number
+  docFreq: Map<string, number>
 }
 
 const historyCacheByVfs = new WeakMap<Vfs, VfsHistoryCache>()
 
+function tokenize(lowerText: string): string[] {
+  return lowerText.split(/[^a-z0-9_./-]+/).filter((t) => t.length > 1)
+}
+
 function getCache(vfs: Vfs): VfsHistoryCache {
   let cache = historyCacheByVfs.get(vfs)
   if (cache === undefined) {
-    cache = { docs: new Map(), lastRev: -1, activeDocs: [], activeSkippedBig: 0 }
+    cache = { docs: new Map(), lastRev: -1, activeDocs: [], activeSkippedBig: 0, avgDocLen: 1, docFreq: new Map() }
     historyCacheByVfs.set(vfs, cache)
   }
   return cache
@@ -58,6 +66,8 @@ function syncCache(vfs: Vfs, cache: VfsHistoryCache): void {
   const files = listSessions(vfs).slice(0, MAX_HISTORY_SCANNED)
   const activeDocs: IndexedSession[] = []
   let skippedBig = 0
+  let totalLen = 0
+  const docFreq = new Map<string, number>()
 
   for (let i = 0; i < files.length; i++) {
     const file = files[i]
@@ -74,9 +84,13 @@ function syncCache(vfs: Vfs, cache: VfsHistoryCache): void {
           corrupt: false,
           id,
           title: null,
+          titleLower: '',
           startedAt: null,
+          startedAtMs: 0,
           haystack: '',
           lower: '',
+          tokenCounts: new Map(),
+          docLen: 0,
         }
       } else {
         let loaded: ReturnType<typeof loadSession> | null = null
@@ -93,9 +107,13 @@ function syncCache(vfs: Vfs, cache: VfsHistoryCache): void {
             corrupt: true,
             id,
             title: null,
+            titleLower: '',
             startedAt: null,
+            startedAtMs: 0,
             haystack: '',
             lower: '',
+            tokenCounts: new Map(),
+            docLen: 0,
           }
         } else {
           const session = loaded.session
@@ -107,6 +125,15 @@ function syncCache(vfs: Vfs, cache: VfsHistoryCache): void {
             }
           }
           const haystack = texts.join('\n')
+          const lower = haystack.toLowerCase()
+          const tokens = tokenize(lower)
+          const tokenCounts = new Map<string, number>()
+          for (let ti = 0; ti < tokens.length; ti++) {
+            const tok = tokens[ti]
+            tokenCounts.set(tok, (tokenCounts.get(tok) ?? 0) + 1)
+          }
+          const startedAt = session.startedAt ?? null
+          const startedAtMs = startedAt ? Date.parse(startedAt) || 0 : 0
           doc = {
             size: st.size,
             mtime: st.mtime,
@@ -114,16 +141,27 @@ function syncCache(vfs: Vfs, cache: VfsHistoryCache): void {
             corrupt: false,
             id,
             title: session.title ?? null,
-            startedAt: session.startedAt ?? null,
+            titleLower: (session.title ?? '').toLowerCase(),
+            startedAt,
+            startedAtMs,
             haystack,
-            lower: haystack.toLowerCase(),
+            lower,
+            tokenCounts,
+            docLen: tokens.length,
           }
         }
       }
       cache.docs.set(file, doc)
     }
-    if (doc.skippedBig) skippedBig++
-    else if (!doc.corrupt) activeDocs.push(doc)
+    if (doc.skippedBig) {
+      skippedBig++
+    } else if (!doc.corrupt) {
+      activeDocs.push(doc)
+      totalLen += doc.docLen
+      for (const tok of doc.tokenCounts.keys()) {
+        docFreq.set(tok, (docFreq.get(tok) ?? 0) + 1)
+      }
+    }
   }
 
   // Keep per-VFS cache bounded when older sessions rotate out
@@ -137,6 +175,8 @@ function syncCache(vfs: Vfs, cache: VfsHistoryCache): void {
   cache.lastRev = rev
   cache.activeDocs = activeDocs
   cache.activeSkippedBig = skippedBig
+  cache.avgDocLen = activeDocs.length > 0 ? Math.max(1, totalLen / activeDocs.length) : 1
+  cache.docFreq = docFreq
 }
 
 /** sessions skipped by the per-file size cap on the last search (receipt) */
@@ -145,12 +185,6 @@ export function lastHistorySkippedBig(): number {
   return lastSkippedBig
 }
 
-/**
- * Cross-thread search: full-text over saved session prompts, titles and
- * turn text, newest sessions first. This is how one bot keeps "all the
- * context" — the answer to "what did we decide about X last week" lives
- * in past threads, and this finds it without resuming them.
- */
 export interface HistoryHit {
   sessionId: string
   title: string | null
@@ -160,6 +194,8 @@ export interface HistoryHit {
 }
 
 const SNIPPET_RADIUS = 140
+const BM25_K1 = 1.5
+const BM25_B = 0.75
 
 function snippetAround(text: string, index: number): string {
   const start = Math.max(0, index - SNIPPET_RADIUS)
@@ -169,6 +205,10 @@ function snippetAround(text: string, index: number): string {
   return `${prefix}${text.slice(start, end).replace(/\s+/g, ' ').trim()}${suffix}`
 }
 
+/**
+ * Cross-thread BM25 full-text search over saved sessions (prompts, titles,
+ * turns, and tool results), ranked by BM25 relevance + title weighting + recency.
+ */
 export function searchHistory(vfs: Vfs, query: string, limit = 8): HistoryHit[] {
   const needle = query.trim().toLowerCase()
   if (needle === '') return []
@@ -180,26 +220,51 @@ export function searchHistory(vfs: Vfs, query: string, limit = 8): HistoryHit[] 
   lastSkippedBig = cache.activeSkippedBig
 
   const docs = cache.activeDocs
+  const N = docs.length
+  if (N === 0) return []
+  const avgLen = cache.avgDocLen
+  const now = Date.now()
   const scored: { doc: IndexedSession; score: number; first: number }[] = []
 
-  for (let i = 0; i < docs.length; i++) {
+  for (let i = 0; i < N; i++) {
     const doc = docs[i]
     const lower = doc.lower
     let score = 0
     let first = -1
+
     for (let t = 0; t < terms.length; t++) {
       const term = terms[t]
-      let at = lower.indexOf(term)
-      let count = 0
-      while (at !== -1 && count < 20) {
-        count++
-        if (first === -1 || at < first) first = at
-        at = lower.indexOf(term, at + term.length)
+      const exactTf = doc.tokenCounts.get(term) ?? 0
+      const at = lower.indexOf(term)
+      if (at !== -1 && (first === -1 || at < first)) first = at
+
+      if (exactTf > 0) {
+        const df = cache.docFreq.get(term) ?? 1
+        const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5))
+        const bm25 = idf * ((exactTf * (BM25_K1 + 1)) / (exactTf + BM25_K1 * (1 - BM25_B + BM25_B * (doc.docLen / avgLen))))
+        score += bm25
+      } else if (at !== -1) {
+        // Substring fallback (e.g. camelCase identifiers, partial paths)
+        let count = 0
+        let pos = at
+        while (pos !== -1 && count < 10) {
+          count++
+          pos = lower.indexOf(term, pos + term.length)
+        }
+        score += 0.6 * Math.log(1 + count)
       }
-      score += count
+      if (doc.titleLower.includes(term)) score += 2.5
     }
+
     if (score === 0) continue
-    scored.push({ doc, score, first })
+    // Exact multi-word phrase bonus
+    if (terms.length > 1 && lower.includes(needle)) score *= 1.35
+    // Gentle recency boost (sessions within the last 7 days get up to +15%)
+    if (doc.startedAtMs > 0) {
+      const ageDays = Math.max(0, (now - doc.startedAtMs) / 86_400_000)
+      score *= 1 + 0.15 / (1 + ageDays / 7)
+    }
+    scored.push({ doc, score: Number(score.toFixed(4)), first })
   }
 
   scored.sort((a, b) => b.score - a.score || String(b.doc.startedAt).localeCompare(String(a.doc.startedAt)))
@@ -216,4 +281,52 @@ export function searchHistory(vfs: Vfs, query: string, limit = 8): HistoryHit[] 
       score,
     }
   })
+}
+
+/**
+ * Hermes-style trajectory export: converts a persisted session into clean,
+ * secret-redacted ShareGPT JSON or JSONL for evaluation, replay, or fine-tuning.
+ */
+export function exportSessionTrajectory(
+  vfs: Vfs,
+  sessionId: string,
+  format: 'sharegpt' | 'jsonl' = 'sharegpt',
+): { ok: true; content: string; turns: number } | { error: string } {
+  const loaded = loadSession(vfs, sessionId)
+  if ('error' in loaded) return { error: loaded.error }
+  const { session } = loaded
+  const conversations: Array<{ from: 'human' | 'gpt' | 'tool'; value: string }> = []
+  for (const turn of session.turns) {
+    if (turn.role === 'user') {
+      conversations.push({ from: 'human', value: redactSecrets(turn.text) })
+    } else if (turn.role === 'assistant') {
+      const callBlock =
+        turn.toolCalls && turn.toolCalls.length > 0
+          ? `\n${turn.toolCalls.map((c) => `<tool_call>${JSON.stringify({ name: c.name, arguments: c.input })}</tool_call>`).join('\n')}`
+          : ''
+      conversations.push({ from: 'gpt', value: redactSecrets(`${turn.text}${callBlock}`.trim()) })
+    } else if (turn.role === 'tool') {
+      const body =
+        turn.toolResults && turn.toolResults.length > 0
+          ? turn.toolResults.map((r) => `<tool_response id="${r.id}">${r.content}</tool_response>`).join('\n')
+          : turn.text
+      conversations.push({ from: 'tool', value: redactSecrets(body) })
+    }
+  }
+  if (format === 'jsonl') {
+    const lines = conversations.map((c, idx) =>
+      JSON.stringify({ sessionId: session.id, model: session.model, step: idx + 1, ...c }),
+    )
+    return { ok: true, content: `${lines.join('\n')}\n`, turns: conversations.length }
+  }
+  const payload = {
+    id: session.id,
+    title: session.title ?? null,
+    provider: session.provider,
+    model: session.model,
+    startedAt: session.startedAt,
+    steps: session.steps,
+    conversations,
+  }
+  return { ok: true, content: `${JSON.stringify(payload, null, 2)}\n`, turns: conversations.length }
 }

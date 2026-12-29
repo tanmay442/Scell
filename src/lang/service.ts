@@ -50,6 +50,8 @@ class LanguageService {
   private dirtyDeletes = new Set<string>()
 
   constructor(private vfs = platform().vfs) {
+    // ISOLATE-GATE: worker-loader — ts-rust WASM runs in a dedicated V8 Web Worker
+    // so typechecking never blocks the UI thread; zero host/OS access.
     this.worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' })
     this.worker.onmessage = (event: MessageEvent) => {
       const msg = event.data as

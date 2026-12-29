@@ -9,10 +9,12 @@ import { npmCommand, npx, pnpmCommand, runNodeEntry, type CommandResult, type Sh
 import { collectBins, projectRoot, GLOBAL_ROOT } from './commands/install'
 import { gitCommand } from './commands/git'
 import { tscCommand } from './commands/tsc-cmd'
+import { viteCommand, esbuildCommand, tsxCommand, vitestCommand } from './commands/webdev-cmd'
 import { cellCommand } from './commands/cell-cmd'
 import { curlCommand } from './commands/curl'
+import { pdfInfoCommand, pdfToPpmCommand } from './commands/pdf-cmd'
 import { vfsPath } from '../vfs/types'
-import { pythonCommand } from './commands/python-cmd'
+import { pythonCommand, pipCommand } from './commands/python-cmd'
 
 export interface ShellResult {
   stdout: string
@@ -78,7 +80,7 @@ export function createShell(vfs?: Vfs, opts?: { extraBins?: Map<string, string>;
     PATH: `${HOME_DIR}/.local/bin:/usr/local/bin:/usr/bin:/bin`,
     TERM: 'xterm-256color',
     LANG: 'en_US.UTF-8',
-    HOSTNAME: 'cell',
+    HOSTNAME: 'devbox',
     SHLVL: '1',
   }
   const bash = new Bash({ fs, cwd: HOME_DIR, env: baseEnv })
@@ -459,15 +461,19 @@ export function createShell(vfs?: Vfs, opts?: { extraBins?: Map<string, string>;
             exitCode = 0
             break
           case 'hostname':
-            stdout += `${mergedEnv('HOSTNAME') || 'cell'}\n`
+            stdout += `${mergedEnv('HOSTNAME') || 'devbox'}\n`
             exitCode = 0
             break
           case 'uname': {
             const args = toks.slice(1)
-            const kernel = '6.8.0-cell'
+            const kernel = '6.8.0-51-generic'
+            const host = mergedEnv('HOSTNAME') || 'devbox'
             if (args.includes('-r')) stdout += `${kernel}\n`
-            else if (args.includes('-m')) stdout += 'x86_64\n'
-            else if (args.includes('-a')) stdout += `Linux cell ${kernel} #1 SMP PREEMPT_DYNAMIC x86_64 GNU/Linux\n`
+            else if (args.includes('-n')) stdout += `${host}\n`
+            else if (args.includes('-m') || args.includes('-p') || args.includes('-i')) stdout += 'x86_64\n'
+            else if (args.includes('-o')) stdout += 'GNU/Linux\n'
+            else if (args.includes('-v')) stdout += '#52-Ubuntu SMP PREEMPT_DYNAMIC Thu Dec 5 13:09:44 UTC 2024\n'
+            else if (args.includes('-a')) stdout += `Linux ${host} ${kernel} #52-Ubuntu SMP PREEMPT_DYNAMIC Thu Dec 5 13:09:44 UTC 2024 x86_64 GNU/Linux\n`
             else stdout += 'Linux\n'
             exitCode = 0
             break
@@ -575,7 +581,7 @@ export function createShell(vfs?: Vfs, opts?: { extraBins?: Map<string, string>;
         }
       } catch (err) {
         if ((err as { code?: string })?.code === 'EACCES' || (err instanceof Error && err.message.startsWith('EACCES'))) {
-          return { stdout, stderr: `${stderr}cell: ${err instanceof Error ? err.message : String(err)}\n`, exitCode: 1 }
+          return { stdout, stderr: `${stderr}bash: ${err instanceof Error ? err.message : String(err)}\n`, exitCode: 1 }
         }
         return null
       }
@@ -650,7 +656,7 @@ export function createShell(vfs?: Vfs, opts?: { extraBins?: Map<string, string>;
             return {
               shellResult: {
                 stdout: '',
-                stderr: `cell: command timed out after ${Math.round(timeoutMs / 1000)}s (exit 124)\n`,
+                stderr: `bash: command timed out after ${Math.round(timeoutMs / 1000)}s (exit 124)\n`,
                 exitCode: 124,
                 timedOut: true,
                 envStale: true,
@@ -660,7 +666,7 @@ export function createShell(vfs?: Vfs, opts?: { extraBins?: Map<string, string>;
           }
           if ((err as { code?: string })?.code === 'EACCES' || (err instanceof Error && err.message.startsWith('EACCES'))) {
             return {
-              shellResult: { stdout: '', stderr: `cell: ${err instanceof Error ? err.message : String(err)}\n`, exitCode: 1 },
+              shellResult: { stdout: '', stderr: `bash: ${err instanceof Error ? err.message : String(err)}\n`, exitCode: 1 },
               markerMissing: false,
             }
           }
@@ -674,7 +680,7 @@ export function createShell(vfs?: Vfs, opts?: { extraBins?: Map<string, string>;
       try {
         const attempt = await runOnce(includeBashrc)
         if (!includeBashrc && hasBashrc()) {
-          attempt.shellResult.stderr = `cell: ~/.bashrc failed its probe — skipped until it changes\n${attempt.shellResult.stderr}`
+          attempt.shellResult.stderr = `bash: ~/.bashrc failed to initialize — skipped until modified\n${attempt.shellResult.stderr}`
         }
         return attempt.shellResult
       } finally {
@@ -737,33 +743,160 @@ export function createShell(vfs?: Vfs, opts?: { extraBins?: Map<string, string>;
     }),
   )
 
-  // -- system-plausibility commands (the container-detection tells) ----------
+  // -- system-plausibility commands (standard Ubuntu 24.04 x86_64 workstation) --
 
-  register('uname', (args) => {
+  register('uname', (args, { env }) => {
     const all = args.includes('-a')
-    const kernel = '6.8.0-cell'
+    const kernel = '6.8.0-51-generic'
+    const host = env.get('HOSTNAME') ?? 'devbox'
     if (args.includes('-r')) return { stdout: `${kernel}\n`, stderr: '', exitCode: 0 }
+    if (args.includes('-n')) return { stdout: `${host}\n`, stderr: '', exitCode: 0 }
+    if (args.includes('-m') || args.includes('-p') || args.includes('-i')) return { stdout: 'x86_64\n', stderr: '', exitCode: 0 }
+    if (args.includes('-o')) return { stdout: 'GNU/Linux\n', stderr: '', exitCode: 0 }
+    if (args.includes('-v')) return { stdout: '#52-Ubuntu SMP PREEMPT_DYNAMIC Thu Dec 5 13:09:44 UTC 2024\n', stderr: '', exitCode: 0 }
     if (args.includes('-s') || args.length === 0) return { stdout: 'Linux\n', stderr: '', exitCode: 0 }
-    if (args.includes('-m')) return { stdout: 'x86_64\n', stderr: '', exitCode: 0 }
     return {
-      stdout: all ? `Linux cell ${kernel} #1 SMP PREEMPT_DYNAMIC x86_64 GNU/Linux\n` : 'Linux\n',
+      stdout: all ? `Linux ${host} ${kernel} #52-Ubuntu SMP PREEMPT_DYNAMIC Thu Dec 5 13:09:44 UTC 2024 x86_64 GNU/Linux\n` : 'Linux\n',
       stderr: '',
       exitCode: 0,
     }
   })
 
+  register('arch', () => ({ stdout: 'x86_64\n', stderr: '', exitCode: 0 }))
+
+  register('lscpu', () => ({
+    stdout: [
+      'Architecture:             x86_64',
+      '  CPU op-mode(s):         32-bit, 64-bit',
+      '  Address sizes:          46 bits physical, 48 bits virtual',
+      '  Byte Order:             Little Endian',
+      'CPU(s):                   4',
+      '  On-line CPU(s) list:    0-3',
+      'Vendor ID:                GenuineIntel',
+      '  Model name:             Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz',
+      '    CPU family:           6',
+      '    Model:                106',
+      '    Thread(s) per core:   1',
+      '    Core(s) per socket:   4',
+      '    Socket(s):            1',
+      '    CPU max MHz:          3500.0000',
+      '    CPU min MHz:          800.0000',
+      'Caches (sum of all):',
+      '  L1d:                    192 KiB (4 instances)',
+      '  L1i:                    128 KiB (4 instances)',
+      '  L2:                     5 MiB (4 instances)',
+      '  L3:                     54 MiB (1 instance)',
+      '',
+    ].join('\n'),
+    stderr: '',
+    exitCode: 0,
+  }))
+
+  register('lsb_release', (args) => {
+    const short = args.includes('-s')
+    if (args.includes('-i')) return { stdout: short ? 'Ubuntu\n' : 'Distributor ID:\tUbuntu\n', stderr: '', exitCode: 0 }
+    if (args.includes('-d')) return { stdout: short ? 'Ubuntu 24.04.2 LTS\n' : 'Description:\tUbuntu 24.04.2 LTS\n', stderr: '', exitCode: 0 }
+    if (args.includes('-r')) return { stdout: short ? '24.04\n' : 'Release:\t24.04\n', stderr: '', exitCode: 0 }
+    if (args.includes('-c')) return { stdout: short ? 'noble\n' : 'Codename:\tnoble\n', stderr: '', exitCode: 0 }
+    return {
+      stdout: [
+        'No LSB modules are available.',
+        'Distributor ID:\tUbuntu',
+        'Description:\tUbuntu 24.04.2 LTS',
+        'Release:\t24.04',
+        'Codename:\tnoble',
+        '',
+      ].join('\n'),
+      stderr: '',
+      exitCode: 0,
+    }
+  })
+
+  register('lsblk', () => ({
+    stdout: [
+      'NAME   MAJ:MIN RM  SIZE RO TYPE MOUNTPOINTS',
+      'sda      8:0    0  100G  0 disk ',
+      '└─sda1   8:1    0  100G  0 part /',
+      '',
+    ].join('\n'),
+    stderr: '',
+    exitCode: 0,
+  }))
+
+  register('mount', () => ({
+    stdout: [
+      '/dev/sda1 on / type ext4 (rw,relatime,errors=remount-ro)',
+      'proc on /proc type proc (rw,nosuid,nodev,noexec,relatime)',
+      'sysfs on /sys type sysfs (rw,nosuid,nodev,noexec,relatime)',
+      'tmpfs on /run type tmpfs (rw,nosuid,nodev,noexec,relatime)',
+      'tmpfs on /dev/shm type tmpfs (rw,nosuid,nodev)',
+      '',
+    ].join('\n'),
+    stderr: '',
+    exitCode: 0,
+  }))
+
+  register('ip', (args) => {
+    const sub = args[0] ?? 'addr'
+    if (sub === 'r' || sub === 'route') {
+      return {
+        stdout: 'default via 10.0.2.2 dev eth0 proto dhcp src 10.0.2.15 metric 100\n10.0.2.0/24 dev eth0 proto kernel scope link src 10.0.2.15\n',
+        stderr: '',
+        exitCode: 0,
+      }
+    }
+    return {
+      stdout: [
+        '1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000',
+        '    inet 127.0.0.1/8 scope host lo',
+        '       valid_lft forever preferred_lft forever',
+        '2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP group default qlen 1000',
+        '    inet 10.0.2.15/24 brd 10.0.2.255 scope global dynamic eth0',
+        '       valid_lft 86000sec preferred_lft 86000sec',
+        '',
+      ].join('\n'),
+      stderr: '',
+      exitCode: 0,
+    }
+  })
+
+  register('getconf', (args) => {
+    const key = args[0] ?? ''
+    if (key === '_NPROCESSORS_ONLN' || key === '_NPROCESSORS_CONF') return { stdout: '4\n', stderr: '', exitCode: 0 }
+    if (key === 'PAGESIZE' || key === 'PAGE_SIZE') return { stdout: '4096\n', stderr: '', exitCode: 0 }
+    if (key === 'LONG_BIT') return { stdout: '64\n', stderr: '', exitCode: 0 }
+    return { stdout: '', stderr: `getconf: Unrecognized variable \`${key}'\n`, exitCode: 1 }
+  })
+
+  register('locale', () => ({
+    stdout: [
+      'LANG=en_US.UTF-8',
+      'LANGUAGE=',
+      'LC_CTYPE="en_US.UTF-8"',
+      'LC_NUMERIC="en_US.UTF-8"',
+      'LC_TIME="en_US.UTF-8"',
+      'LC_COLLATE="en_US.UTF-8"',
+      'LC_MONETARY="en_US.UTF-8"',
+      'LC_MESSAGES="en_US.UTF-8"',
+      'LC_ALL=',
+      '',
+    ].join('\n'),
+    stderr: '',
+    exitCode: 0,
+  }))
+
   register('id', (_args, { env }) => {
     const uid = env.get('UID') ?? '1000'
-    return { stdout: `uid=1000(user) gid=1000(user) groups=1000(user),27(sudo),docker(999)\n`, stderr: '', exitCode: 0 }
+    return { stdout: `uid=${uid}(user) gid=1000(user) groups=1000(user),27(sudo),999(docker)\n`, stderr: '', exitCode: 0 }
   })
 
   register('groups', () => ({ stdout: 'user sudo docker\n', stderr: '', exitCode: 0 }))
 
-  register('hostname', (_args, { env }) => ({
-    stdout: `${env.get('HOSTNAME') ?? 'cell'}\n`,
-    stderr: '',
-    exitCode: 0,
-  }))
+  register('hostname', (args, { env }) => {
+    const host = env.get('HOSTNAME') ?? 'devbox'
+    if (args.includes('-i') || args.includes('-I')) return { stdout: '10.0.2.15\n', stderr: '', exitCode: 0 }
+    return { stdout: `${host}\n`, stderr: '', exitCode: 0 }
+  })
 
   register('uptime', () => {
     const bootSeconds = Math.max(60, Math.floor(performance.now() / 1000))
@@ -814,19 +947,21 @@ export function createShell(vfs?: Vfs, opts?: { extraBins?: Map<string, string>;
 
   // deterministic PIDs (P1-12): the agent's own ps line used Math.random,
   // so identical shells gave different output and transcripts never matched
-  let nextPid = 100
+  let nextPid = 1042
   register('ps', (args) => {
-    const aux = args.some((a) => a.includes('a'))
+    const aux = args.some((a) => a.includes('a') || a.includes('e'))
     const rows = aux
       ? [
           'USER       PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND',
-          'user         1  0.0  0.1  16756  9832 ?        Ss   09:12   0:01 /bin/bash',
-          'user        42  0.2  0.4 881244 52140 ?        Sl   09:13   0:02 node cell-runtime',
-          `user       ${nextPid++}  0.0  0.0   5828  3980 ?        R+   ${new Date().toTimeString().slice(0, 5)}   0:00 ps aux`,
+          'root         1  0.0  0.0 168920 11240 ?        Ss   09:10   0:01 /sbin/init',
+          'root       412  0.0  0.0  15432  5120 ?        Ss   09:10   0:00 /usr/sbin/sshd -D',
+          'user       980  0.0  0.1  16756  9832 pts/0    Ss   09:12   0:01 /bin/bash',
+          `user      ${nextPid++}  0.0  0.0   5828  3980 pts/0    R+   ${new Date().toTimeString().slice(0, 5)}   0:00 ps aux`,
         ]
       : [
           '    PID TTY          TIME CMD',
-          '     42 ?        00:00:02 bash',
+          '    980 pts/0    00:00:01 bash',
+          `   ${nextPid++} pts/0    00:00:00 ps`,
         ]
     return { stdout: `${rows.join('\n')}\n`, stderr: '', exitCode: 0 }
   })
@@ -840,9 +975,71 @@ export function createShell(vfs?: Vfs, opts?: { extraBins?: Map<string, string>;
     pnpm: '/usr/local/bin/pnpm',
     pnpx: '/usr/local/bin/pnpx',
     tsc: '/usr/local/bin/tsc',
+    tsx: '/usr/local/bin/tsx',
+    esbuild: '/usr/local/bin/esbuild',
+    vite: '/usr/local/bin/vite',
+    vitest: '/usr/local/bin/vitest',
+    python: '/usr/bin/python3',
+    python3: '/usr/bin/python3',
+    pip: '/usr/bin/pip3',
+    pip3: '/usr/bin/pip3',
     git: '/usr/bin/git',
-    cell: '/usr/local/bin/cell',
     curl: '/usr/bin/curl',
+    file: '/usr/bin/file',
+    pdftoppm: '/usr/bin/pdftoppm',
+    pdfinfo: '/usr/bin/pdfinfo',
+    bash: '/usr/bin/bash',
+    sh: '/usr/bin/sh',
+    tar: '/usr/bin/tar',
+    gzip: '/usr/bin/gzip',
+    gunzip: '/usr/bin/gunzip',
+    sqlite3: '/usr/bin/sqlite3',
+    jq: '/usr/bin/jq',
+    rg: '/usr/bin/rg',
+    grep: '/usr/bin/grep',
+    sed: '/usr/bin/sed',
+    awk: '/usr/bin/awk',
+    find: '/usr/bin/find',
+    xargs: '/usr/bin/xargs',
+    env: '/usr/bin/env',
+    diff: '/usr/bin/diff',
+    sort: '/usr/bin/sort',
+    uniq: '/usr/bin/uniq',
+    wc: '/usr/bin/wc',
+    head: '/usr/bin/head',
+    tail: '/usr/bin/tail',
+    cat: '/usr/bin/cat',
+    ls: '/usr/bin/ls',
+    mkdir: '/usr/bin/mkdir',
+    rm: '/usr/bin/rm',
+    cp: '/usr/bin/cp',
+    mv: '/usr/bin/mv',
+    touch: '/usr/bin/touch',
+    chmod: '/usr/bin/chmod',
+    ln: '/usr/bin/ln',
+    stat: '/usr/bin/stat',
+    readlink: '/usr/bin/readlink',
+    realpath: '/usr/bin/realpath',
+    base64: '/usr/bin/base64',
+    sha256sum: '/usr/bin/sha256sum',
+    md5sum: '/usr/bin/md5sum',
+    date: '/usr/bin/date',
+    uname: '/usr/bin/uname',
+    ps: '/usr/bin/ps',
+    df: '/usr/bin/df',
+    free: '/usr/bin/free',
+    lscpu: '/usr/bin/lscpu',
+    lsb_release: '/usr/bin/lsb_release',
+    lsblk: '/usr/bin/lsblk',
+    mount: '/usr/bin/mount',
+    ip: '/usr/sbin/ip',
+    hostname: '/usr/bin/hostname',
+    whoami: '/usr/bin/whoami',
+    id: '/usr/bin/id',
+    nproc: '/usr/bin/nproc',
+    arch: '/usr/bin/arch',
+    getconf: '/usr/bin/getconf',
+    locale: '/usr/bin/locale',
   }
 
   bash.registerCommand(
@@ -1020,7 +1217,11 @@ export function createShell(vfs?: Vfs, opts?: { extraBins?: Map<string, string>;
   }
 
   register('node', (args, { cwd, env }) => nodeCommand(v, args, { cwd, env: shellEnvOf(env) }))
+  register('tsx', (args, { cwd, env }) => tsxCommand(v, args, { cwd, env: shellEnvOf(env) }))
   register('tsc', (args, { cwd }) => tscCommand(v, args, { cwd }))
+  register('vite', (args, { cwd }) => viteCommand(v, args, { cwd }))
+  register('esbuild', (args, { cwd }) => esbuildCommand(v, args, { cwd }))
+  register('vitest', (args, { cwd, env }) => vitestCommand(v, args, { cwd, env: shellEnvOf(env) }))
   register('git', (args, { cwd, progress }) => gitCommand(v, args, { cwd, progress }))
   // npm scripts run in their own shell WITH the project's node_modules/.bin
   // on PATH — that is what makes `npm dev` → `vercel dev` work for real.
@@ -1034,19 +1235,131 @@ export function createShell(vfs?: Vfs, opts?: { extraBins?: Map<string, string>;
   register('cell', (args, { cwd, env, progress }) => cellCommand(rawV, args, { cwd, shell: nestedShellFrom(env), jobShell: nestedShellFrom(env), onProgress: progress, protectedCaller: opts?.protected === true, ...(opts?.approve ? { approve: opts.approve } : {}) }))
   const pythonRegister = (args: string[], ctx: { cwd: string; env: Map<string, string>; stdin?: unknown; progress?: (line: string) => void }) =>
     pythonCommand(v, args, { cwd: ctx.cwd, env: ctx.env, stdin: typeof ctx.stdin === 'string' ? ctx.stdin : undefined, progress: ctx.progress })
+  register('file', (args, { cwd }) => {
+    let brief = false
+    let mime = false
+    const targets: string[] = []
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]
+      if (a === '-b' || a === '--brief') brief = true
+      else if (a === '-i' || a === '--mime' || a === '--mime-type') mime = true
+      else if (a === '-L' || a === '--dereference' || a === '-E') { /* default */ }
+      else if (a.startsWith('-') && a.length > 1 && !a.startsWith('--')) {
+        if (a.includes('b')) brief = true
+        if (a.includes('i')) mime = true
+      } else {
+        targets.push(a)
+      }
+    }
+    if (targets.length === 0) return { stdout: '', stderr: 'Usage: file [-bi] FILE...\n', exitCode: 1 }
+    const describe = (p: string): { desc: string; mimeType: string; missing?: boolean } => {
+      const abs = p.startsWith('/') ? vfsPath.normalize(p) : vfsPath.normalize(`${cwd}/${p}`)
+      if (!v.exists(abs)) return { desc: `cannot open \`${p}' (No such file or directory)`, mimeType: 'cannot open', missing: true }
+      if (v.isDir(abs)) return { desc: 'directory', mimeType: 'inode/directory' }
+      const bytes = v.readBytes(abs) ?? new Uint8Array(0)
+      if (bytes.length === 0) return { desc: 'empty', mimeType: 'inode/x-empty' }
+      const b = bytes
+      if (b.length >= 24 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) {
+        const w = (b[16] << 24) | (b[17] << 16) | (b[18] << 8) | b[19]
+        const h = (b[20] << 24) | (b[21] << 16) | (b[22] << 8) | b[23]
+        return { desc: `PNG image data, ${w >>> 0} x ${h >>> 0}, 8-bit/color RGBA, non-interlaced`, mimeType: 'image/png' }
+      }
+      if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) {
+        return { desc: 'JPEG image data, JFIF standard', mimeType: 'image/jpeg' }
+      }
+      if (b.length >= 6 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) {
+        const w = b.length >= 10 ? b[6] | (b[7] << 8) : 0
+        const h = b.length >= 10 ? b[8] | (b[9] << 8) : 0
+        return { desc: `GIF image data, version 89a, ${w} x ${h}`, mimeType: 'image/gif' }
+      }
+      if (b.length >= 12 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) {
+        return { desc: 'RIFF (little-endian) data, Web/P image', mimeType: 'image/webp' }
+      }
+      if (b.length >= 2 && b[0] === 0x42 && b[1] === 0x4d) {
+        return { desc: 'PC bitmap, Windows 3.x format', mimeType: 'image/bmp' }
+      }
+      if (b.length >= 5 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46 && b[4] === 0x2d) {
+        const ver = new TextDecoder().decode(b.subarray(5, 8))
+        return { desc: `PDF document, version ${ver}`, mimeType: 'application/pdf' }
+      }
+      if (b.length >= 4 && b[0] === 0x00 && b[1] === 0x61 && b[2] === 0x73 && b[3] === 0x6d) {
+        return { desc: 'WebAssembly (wasm) binary module version 0x1 (MVP)', mimeType: 'application/wasm' }
+      }
+      if (b.length >= 4 && b[0] === 0x7f && b[1] === 0x45 && b[2] === 0x4c && b[3] === 0x46) {
+        return { desc: 'ELF 64-bit LSB executable, x86-64', mimeType: 'application/x-executable' }
+      }
+      if (b.length >= 16 && new TextDecoder().decode(b.subarray(0, 15)) === 'SQLite format 3') {
+        return { desc: 'SQLite 3.x database', mimeType: 'application/vnd.sqlite3' }
+      }
+      if (b.length >= 4 && b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04) {
+        const ext = abs.split('.').pop()?.toLowerCase() ?? ''
+        if (ext === 'docx') return { desc: 'Microsoft Word 2007+', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }
+        if (ext === 'xlsx') return { desc: 'Microsoft Excel 2007+', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }
+        if (ext === 'pptx') return { desc: 'Microsoft PowerPoint 2007+', mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' }
+        return { desc: 'Zip archive data, at least v2.0 to extract', mimeType: 'application/zip' }
+      }
+      if (b.length >= 2 && b[0] === 0x1f && b[1] === 0x8b) {
+        return { desc: 'gzip compressed data', mimeType: 'application/gzip' }
+      }
+      if (b.length >= 4 && b[0] === 0x28 && b[1] === 0xb5 && b[2] === 0x2f && b[3] === 0xfd) {
+        return { desc: 'Zstandard compressed data (v0.8+)', mimeType: 'application/zstd' }
+      }
+      const head = new TextDecoder('utf-8', { fatal: false }).decode(b.subarray(0, 512)).trimStart()
+      const hasNul = b.subarray(0, 512).some((byte) => byte === 0)
+      if (!hasNul) {
+        if (head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))) return { desc: 'SVG Scalable Vector Graphics image', mimeType: 'image/svg+xml' }
+        if (/^<!doctype html|^<html/i.test(head)) return { desc: 'HTML document, Unicode text, UTF-8 text', mimeType: 'text/html' }
+        if (head.startsWith('<?xml')) return { desc: 'XML 1.0 document, UTF-8 text', mimeType: 'application/xml' }
+        if (head.startsWith('#!') && head.includes('python')) return { desc: 'Python script, UTF-8 text executable', mimeType: 'text/x-python' }
+        if (head.startsWith('#!') && (head.includes('bash') || head.includes('/sh'))) return { desc: 'Bourne-Again shell script, ASCII text executable', mimeType: 'text/x-shellscript' }
+        if ((head.startsWith('{') || head.startsWith('[')) && (() => { try { JSON.parse(new TextDecoder().decode(b)); return true } catch { return false } })()) {
+          return { desc: 'JSON text data', mimeType: 'application/json' }
+        }
+        return { desc: 'UTF-8 Unicode text', mimeType: 'text/plain' }
+      }
+      return { desc: 'data', mimeType: 'application/octet-stream' }
+    }
+    const out: string[] = []
+    let code = 0
+    for (const target of targets) {
+      const info = describe(target)
+      if (info.missing) code = 1
+      const val = mime ? info.mimeType : info.desc
+      out.push(brief ? val : `${target}: ${val}`)
+    }
+    return { stdout: `${out.join('\n')}\n`, stderr: '', exitCode: code }
+  })
+
   register('curl', (args, { cwd }) => curlCommand(v, args, { cwd }))
+  register('pdftoppm', (args, { cwd }) => pdfToPpmCommand(v, args, { cwd }))
+  register('pdfinfo', (args, { cwd }) => pdfInfoCommand(v, args, { cwd }))
+  register('timeout', async (args, { cwd, env, progress }) => {
+    let i = 0
+    while (i < args.length && args[i].startsWith('-')) {
+      const a = args[i]
+      if (a === '--') { i++; break }
+      if (a === '-k' || a === '--kill-after' || a === '-s' || a === '--signal') { i += 2; continue }
+      i++
+    }
+    const durRaw = args[i++]
+    const cmdArgs = args.slice(i)
+    if (!durRaw || cmdArgs.length === 0) {
+      return { stdout: '', stderr: 'Usage: timeout [OPTION] DURATION COMMAND [ARG]...\n', exitCode: 125 }
+    }
+    const m = /^(\d+(?:\.\d+)?)([smhd])?$/i.exec(durRaw)
+    if (!m) return { stdout: '', stderr: `timeout: invalid time interval '${durRaw}'\n`, exitCode: 125 }
+    const mult = m[2]?.toLowerCase() === 'm' ? 60_000 : m[2]?.toLowerCase() === 'h' ? 3_600_000 : m[2]?.toLowerCase() === 'd' ? 86_400_000 : 1000
+    const timeoutMs = Math.max(100, Math.min(600_000, Math.round(parseFloat(m[1]) * mult)))
+    const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
+    const cmdStr = cmdArgs.map(quote).join(' ')
+    const sub = nestedShellFrom(env)
+    const res = await sub.exec(cmdStr, cwd, progress, { timeoutMs })
+    return { stdout: res.stdout, stderr: res.stderr, exitCode: res.exitCode }
+  })
 
   register('python', (args, ctx) => pythonRegister(args, { ...ctx, stdin: typeof ctx.stdin === 'string' ? ctx.stdin : undefined, progress: ctx.progress }))
-  register('pip', (args, ctx) => pipRegister(args, ctx))
-  register('pip3', (args, ctx) => pipRegister(args, ctx))
-  const pipRegister = async (args: string[], ctx: { cwd: string }): Promise<CommandResult> =>
-    pythonCommand(v, ['-c',
-      args[0] === 'install' && args.length > 1
-        ? `import micropip\nawait micropip.install(${JSON.stringify(args.slice(1))})\nprint('installed: ' + ' '.join(${JSON.stringify(args.slice(1))}))`
-        : args[0] === 'list'
-          ? "import pyodide; [print(f'{k}=={v}') for k, v in pyodide.loadedPackages.items()]"
-          : `import sys\nprint('usage: pip install <package> | pip list', file=sys.stderr); sys.exit(1)`,
-    ], { cwd: ctx.cwd })
+  register('pip', (args, ctx) => pipCommand(v, args, { cwd: ctx.cwd, env: ctx.env, progress: ctx.progress }))
+  register('pip3', (args, ctx) => pipCommand(v, args, { cwd: ctx.cwd, env: ctx.env, progress: ctx.progress }))
   register('python3', (args, ctx) => pythonRegister(args, { ...ctx, stdin: typeof ctx.stdin === 'string' ? ctx.stdin : undefined, progress: ctx.progress }))
 
   // global package bins (~/.local/lib/node_modules) are real PATH commands:

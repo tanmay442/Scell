@@ -1,4 +1,4 @@
-import type { Vfs, VfsEvent, VfsFileMap, VfsStat } from './types'
+import type { Vfs, VfsEvent, VfsFileMap, VfsMemoryStats, VfsStat } from './types'
 import { vfsPath, isAlreadyNormalized } from './types'
 
 interface FileNode {
@@ -71,13 +71,41 @@ const encoder = new TextEncoder()
  * - Lazily cached UTF-8 bytes per FileNode so payload/git/shell reads don't re-encode
  * - Monotonic `revision()` for downstream incremental delta sync & caches
  */
+/** Hard cap on derived UTF-8 cachedBytes across text FileNodes (4 MB) so
+ * reading/executing large node_modules trees never doubles VFS heap memory. */
+const MAX_CACHED_UTF8_BYTES = 4 * 1024 * 1024
+
 export function createVfs(initial?: VfsFileMap): Vfs {
   const root: DirNode = newDir()
   const nodes = new Map<string, Node>([['/', root]])
   const files = new Map<string, FileNode>()
   const watchers = new Set<(e: VfsEvent) => void>()
+  /** Insertion-ordered LRU of FileNodes holding derived `cachedBytes`. */
+  const cachedBytesLru = new Set<FileNode>()
+  let cachedBytesTotal = 0
   let sortedFilesCache: string[] | null = null
   let rev = 0
+
+  function dropCachedBytes(node: FileNode): void {
+    if (node.cachedBytes !== undefined) {
+      cachedBytesTotal -= node.cachedBytes.byteLength
+      node.cachedBytes = undefined
+      cachedBytesLru.delete(node)
+    }
+  }
+
+  function storeCachedBytes(node: FileNode, bytes: Uint8Array): void {
+    if (bytes.byteLength > MAX_CACHED_UTF8_BYTES) return
+    dropCachedBytes(node)
+    while (cachedBytesTotal + bytes.byteLength > MAX_CACHED_UTF8_BYTES && cachedBytesLru.size > 0) {
+      const oldest = cachedBytesLru.values().next().value
+      if (oldest === undefined) break
+      dropCachedBytes(oldest)
+    }
+    node.cachedBytes = bytes
+    cachedBytesTotal += bytes.byteLength
+    cachedBytesLru.add(node)
+  }
 
   function emit(e: VfsEvent) {
     rev++
@@ -160,6 +188,7 @@ export function createVfs(initial?: VfsFileMap): Vfs {
   function removeSubtreeFromIndex(path: string, node: Node) {
     nodes.delete(path)
     if (node.type === 'file') {
+      dropCachedBytes(node)
       files.delete(path)
       return
     }
@@ -272,10 +301,14 @@ export function createVfs(initial?: VfsFileMap): Vfs {
       if (node.type !== 'file') throw new Error(`EISDIR: read of directory '${vfsPath.normalize(path)}'`)
       if (typeof node.content === 'string') {
         let bytes = node.cachedBytes
-        if (bytes === undefined) {
-          bytes = encoder.encode(node.content)
-          node.cachedBytes = bytes
+        if (bytes !== undefined) {
+          // Promote to MRU
+          cachedBytesLru.delete(node)
+          cachedBytesLru.add(node)
+          return bytes
         }
+        bytes = encoder.encode(node.content)
+        storeCachedBytes(node, bytes)
         return bytes
       }
       return node.content
@@ -298,8 +331,8 @@ export function createVfs(initial?: VfsFileMap): Vfs {
         if (existing.type === 'dir') throw new Error(`EISDIR: cannot write directory '${p}'`)
         if (sameContent(existing.content, content)) return
         const now = Date.now()
+        dropCachedBytes(existing)
         existing.content = content
-        existing.cachedBytes = undefined
         existing.mtime = now
         existing.stat = { type: 'file', size: content.length, mtime: now }
         emit({ kind: 'write', path: p })
@@ -320,8 +353,8 @@ export function createVfs(initial?: VfsFileMap): Vfs {
         if (existing.type === 'dir') throw new Error(`EISDIR: cannot write directory '${p}'`)
         if (sameContent(existing.content, content)) return
         const now = Date.now()
+        dropCachedBytes(existing)
         existing.content = content
-        existing.cachedBytes = undefined
         existing.mtime = now
         existing.stat = { type: 'file', size: content.byteLength, mtime: now }
         emit({ kind: 'write', path: p })
@@ -422,11 +455,36 @@ export function createVfs(initial?: VfsFileMap): Vfs {
       nodes.clear()
       nodes.set('/', root)
       files.clear()
+      cachedBytesLru.clear()
+      cachedBytesTotal = 0
       sortedFilesCache = null
       for (const [path, content] of Object.entries(nextFiles)) {
         insertFile(vfsPath.normalize(path), content)
       }
       emit({ kind: 'write', path: '/' })
+    },
+    memoryStats(): VfsMemoryStats {
+      let textBytes = 0
+      let binaryBytes = 0
+      for (const node of files.values()) {
+        if (typeof node.content === 'string') textBytes += node.content.length * 2
+        else binaryBytes += node.content.byteLength
+      }
+      return {
+        fileCount: files.size,
+        textBytes,
+        binaryBytes,
+        cachedBytes: cachedBytesTotal,
+        totalBytes: textBytes + binaryBytes + cachedBytesTotal,
+      }
+    },
+    compactMemory(): number {
+      const freed = cachedBytesTotal
+      for (const node of cachedBytesLru) node.cachedBytes = undefined
+      cachedBytesLru.clear()
+      cachedBytesTotal = 0
+      sortedFilesCache = null
+      return freed
     },
     watch(cb) {
       watchers.add(cb)

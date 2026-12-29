@@ -52,6 +52,160 @@ const FALLBACK_TSCONFIG = `${JSON.stringify(
   2,
 )}\n`
 
+/** Built-in ambient declarations for Cell's zero-install pure-V8 test runners
+ * (`vitest`, `vitest/globals`, `node:test`, `node:assert`) so `tsc --noEmit`
+ * succeeds cleanly even before `npm install`. */
+const BUILTIN_VITEST_DTS = `
+declare module 'vitest' {
+  export interface Assertion<T = any> {
+    toBe(expected: any): void
+    toEqual(expected: any): void
+    toStrictEqual(expected: any): void
+    toContain(expected: any): void
+    toMatch(expected: string | RegExp): void
+    toThrow(expected?: string | RegExp | Error | (new (...args: any[]) => any)): void
+    toBeInstanceOf(expected: new (...args: any[]) => any): void
+    toBeNaN(): void
+    toBeTruthy(): void
+    toBeFalsy(): void
+    toBeNull(): void
+    toBeUndefined(): void
+    toBeDefined(): void
+    toBeGreaterThan(n: number): void
+    toBeGreaterThanOrEqual(n: number): void
+    toBeLessThan(n: number): void
+    toBeLessThanOrEqual(n: number): void
+    toBeCloseTo(n: number, digits?: number): void
+    toHaveLength(n: number): void
+    toHaveProperty(key: string, value?: any): void
+    toMatchObject(obj: Record<string, any>): void
+    toHaveBeenCalled(): void
+    toHaveBeenCalledTimes(n: number): void
+    toHaveBeenCalledWith(...args: any[]): void
+    not: Assertion<T>
+    resolves: Assertion<Awaited<T>>
+    rejects: Assertion<any>
+  }
+  export function describe(name: string, fn: () => void): void
+  export function it(name: string, fn: () => void | Promise<void>): void
+  export function test(name: string, fn: () => void | Promise<void>): void
+  export function expect<T = any>(actual: T): Assertion<T>
+  export function beforeEach(fn: () => void | Promise<void>): void
+  export function afterEach(fn: () => void | Promise<void>): void
+  export function beforeAll(fn: () => void | Promise<void>): void
+  export function afterAll(fn: () => void | Promise<void>): void
+  export const vi: {
+    fn<T extends (...args: any[]) => any = (...args: any[]) => any>(impl?: T): T & { mock: { calls: any[][] }; mockReturnValue(v: any): any; mockImplementation(f: any): any; mockReset(): void }
+    spyOn(obj: any, method: string): any
+    restoreAllMocks(): void
+    clearAllMocks(): void
+    useFakeTimers(): void
+    useRealTimers(): void
+    advanceTimersByTime(ms: number): void
+  }
+}
+declare module 'node:test' {
+  export function describe(name: string, fn: () => void | Promise<void>): void
+  export function it(name: string, fn: () => void | Promise<void>): void
+  export function test(name: string, fn: () => void | Promise<void>): void
+  export default test
+}
+declare module 'node:assert' {
+  export function ok(value: unknown, message?: string | Error): asserts value
+  export function equal(actual: unknown, expected: unknown, message?: string | Error): void
+  export function strictEqual<T>(actual: unknown, expected: T, message?: string | Error): asserts actual is T
+  export function notStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void
+  export function deepEqual(actual: unknown, expected: unknown, message?: string | Error): void
+  export function deepStrictEqual<T>(actual: unknown, expected: T, message?: string | Error): asserts actual is T
+  export function throws(fn: () => unknown, error?: RegExp | Function | Error, message?: string): void
+  export function rejects(fn: Promise<unknown> | (() => Promise<unknown>), error?: RegExp | Function | Error): Promise<void>
+  export function match(str: string, re: RegExp, message?: string): void
+  interface AssertFn {
+    (value: unknown, message?: string | Error): asserts value
+    ok: typeof ok
+    equal: typeof equal
+    strictEqual: typeof strictEqual
+    notStrictEqual: typeof notStrictEqual
+    deepEqual: typeof deepEqual
+    deepStrictEqual: typeof deepStrictEqual
+    throws: typeof throws
+    rejects: typeof rejects
+    match: typeof match
+  }
+  const assert: AssertFn
+  export default assert
+}
+declare module 'node:assert/strict' {
+  export function ok(value: unknown, message?: string | Error): asserts value
+  export function equal(actual: unknown, expected: unknown, message?: string | Error): void
+  export function strictEqual<T>(actual: unknown, expected: T, message?: string | Error): asserts actual is T
+  export function notStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void
+  export function deepEqual(actual: unknown, expected: unknown, message?: string | Error): void
+  export function deepStrictEqual<T>(actual: unknown, expected: T, message?: string | Error): asserts actual is T
+  export function throws(fn: () => unknown, error?: RegExp | Function | Error, message?: string): void
+  export function rejects(fn: Promise<unknown> | (() => Promise<unknown>), error?: RegExp | Function | Error): Promise<void>
+  export function match(str: string, re: RegExp, message?: string): void
+  interface StrictAssertFn {
+    (value: unknown, message?: string | Error): asserts value
+    ok: typeof ok
+    equal: typeof equal
+    strictEqual: typeof strictEqual
+    notStrictEqual: typeof notStrictEqual
+    deepEqual: typeof deepEqual
+    deepStrictEqual: typeof deepStrictEqual
+    throws: typeof throws
+    rejects: typeof rejects
+    match: typeof match
+  }
+  const strictAssert: StrictAssertFn
+  export default strictAssert
+}
+`
+
+const BUILTIN_VITEST_GLOBALS_DTS = `
+import type { Assertion } from 'vitest'
+declare global {
+  function describe(name: string, fn: () => void): void
+  function it(name: string, fn: () => void | Promise<void>): void
+  function test(name: string, fn: () => void | Promise<void>): void
+  function expect<T = any>(actual: T): Assertion<T>
+  function beforeEach(fn: () => void | Promise<void>): void
+  function afterEach(fn: () => void | Promise<void>): void
+  function beforeAll(fn: () => void | Promise<void>): void
+  function afterAll(fn: () => void | Promise<void>): void
+}
+export {}
+`
+
+function injectBuiltinTypes(files: Map<string, string>, projectDir?: string): void {
+  const roots = new Set<string>([PROJECT])
+  if (projectDir && projectDir.startsWith(PROJECT)) roots.add(projectDir)
+  for (const root of roots) {
+    const vitestPkg = `${root}/node_modules/vitest/package.json`
+    if (!files.has(vitestPkg)) {
+      files.set(vitestPkg, '{"name":"vitest","types":"./index.d.ts","exports":{".":{"types":"./index.d.ts"},"./globals":{"types":"./globals.d.ts"}}}\n')
+      files.set(`${root}/node_modules/vitest/index.d.ts`, BUILTIN_VITEST_DTS)
+      files.set(`${root}/node_modules/vitest/globals.d.ts`, BUILTIN_VITEST_GLOBALS_DTS)
+    }
+    const globalsAtTypes = `${root}/node_modules/@types/vitest/globals.d.ts`
+    if (!files.has(globalsAtTypes)) {
+      files.set(globalsAtTypes, BUILTIN_VITEST_GLOBALS_DTS)
+    }
+    const globalsAtTypesPkg = `${root}/node_modules/@types/vitest__globals/index.d.ts`
+    if (!files.has(globalsAtTypesPkg)) {
+      files.set(globalsAtTypesPkg, BUILTIN_VITEST_GLOBALS_DTS)
+    }
+    const vitePkg = `${root}/node_modules/vite/package.json`
+    if (!files.has(vitePkg)) {
+      files.set(vitePkg, '{"name":"vite","types":"./index.d.ts"}\n')
+      files.set(
+        `${root}/node_modules/vite/index.d.ts`,
+        `export interface UserConfig { [key: string]: any }\nexport function defineConfig<T = UserConfig>(config: T): T\n`,
+      )
+    }
+  }
+}
+
 interface SyncFullRequest {
   type: 'sync-full'
   files: Record<string, string>
@@ -151,6 +305,14 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           runArgs = ['-p', PROJECT]
         }
       }
+      const projectIdx = runArgs.findIndex((a) => a === '-p' || a === '--project')
+      const explicitDir =
+        projectIdx !== -1 && runArgs[projectIdx + 1]
+          ? runArgs[projectIdx + 1].endsWith('.json')
+            ? tsconfigDir(runArgs[projectIdx + 1])
+            : runArgs[projectIdx + 1]
+          : undefined
+      injectBuiltinTypes(files, explicitDir)
       const result = await tsc(runArgs, {
         files,
         diagnostics: 'json',

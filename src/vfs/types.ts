@@ -20,6 +20,14 @@ export interface VfsStat {
   mtime: number
 }
 
+export interface VfsMemoryStats {
+  fileCount: number
+  textBytes: number
+  binaryBytes: number
+  cachedBytes: number
+  totalBytes: number
+}
+
 export type VfsEventKind = 'write' | 'mkdir' | 'delete' | 'rename'
 
 export interface VfsEvent {
@@ -77,6 +85,10 @@ export interface Vfs {
   ): void
   /** Empty directories (no descendant files), with optional subtree pruning. */
   listEmptyDirs?(skipDir?: (dirPath: string) => boolean): string[]
+  /** Live memory footprint breakdown (files + derived UTF-8 byte cache). */
+  memoryStats?(): VfsMemoryStats
+  /** Shed derived caches (UTF-8 byte cache, sorted file list) to minimize RAM. Returns freed bytes. */
+  compactMemory?(): number
 }
 
 /**

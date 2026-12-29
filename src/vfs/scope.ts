@@ -159,7 +159,23 @@ export function scopeVfs(vfs: Vfs, dir: string, mounts?: Record<string, string>,
     return out
   }
 
-  return {
+  const scopeAncestors = new Set<string>()
+  const addAncestors = (p: string) => {
+    let cur = vfsPath.normalize(p)
+    for (;;) {
+      const slash = cur.lastIndexOf('/')
+      if (slash <= 0) {
+        scopeAncestors.add('/')
+        break
+      }
+      cur = cur.slice(0, slash)
+      scopeAncestors.add(cur)
+    }
+  }
+  addAncestors(scopeRoot)
+  for (const m of mountList) addAncestors(m.from)
+
+  const scopedVfs: Vfs = {
     ...(vfs.revision !== undefined ? { revision: () => vfs.revision!() } : {}),
     exists(path) {
       const real = resolve(path)
@@ -295,4 +311,11 @@ export function scopeVfs(vfs: Vfs, dir: string, mounts?: Record<string, string>,
       })
     },
   }
+  Object.defineProperty(scopedVfs, '__cellScopeAncestors', {
+    value: scopeAncestors,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  })
+  return scopedVfs
 }

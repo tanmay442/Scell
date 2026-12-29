@@ -22,7 +22,8 @@ describe('skill loader', () => {
     expect(names).toContain('preview')
     expect(names).toContain('debug-tsc')
     expect(names).toContain('images')
-    expect(BUILTIN_SKILLS.length).toBe(6)
+    expect(names).toContain('data-analysis')
+    expect(BUILTIN_SKILLS.length).toBe(7)
   })
 
   it('home skills override builtins, project skills override home', () => {

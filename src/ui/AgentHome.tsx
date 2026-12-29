@@ -53,7 +53,8 @@ import {
   DocumentIcon,
   ArrowsPointingOutIcon,
 } from '@heroicons/react/24/outline'
-import { agentActions, agentStore, COMPACT_AT_CHARS, threadWorkspace, type AgentConfigForm, type ChatEntry, type SessionInfo } from './agent-store'
+import { agentActions, agentStore, COMPACT_AT_CHARS, threadWorkspace, type AgentConfigForm, type ChatEntry, type LocalProviderConfig, type SessionInfo } from './agent-store'
+import { fetchProviderModels, type DiscoveredModel } from '../shell/commands/agent-models'
 import { fetchServerThreads, fetchThreadDetail, discoverTelegramChats, setServerToken as setServerTokenValue, setServerUrl, serverToken, serverUrl, telegramServerCommand, testTelegramToken, type ServerThread, type ServerThreadDetail } from './server-threads'
 import { platform } from '../platform'
 import { groupItems, splitHtmlBlocks } from './agent-entries'
@@ -173,7 +174,7 @@ function HtmlVisual({ path, html }: { path?: string; html?: string }) {
   // so short visuals would never shrink below the initial height.
   // color-scheme:dark (above) is what stops Chrome painting a white
   // canvas under the transparent document on http pages.
-  const reporter = '<script>function __cellMeasure(){var b=document.body;return b?Math.max(b.offsetHeight,b.scrollHeight):0}function __cellReport(){try{parent.postMessage({__cellVisualHeight:__cellMeasure()},"*")}catch(e){}}window.addEventListener("load",function(){__cellReport();setTimeout(__cellReport,300);setTimeout(__cellReport,1200)});if(window.ResizeObserver){new ResizeObserver(__cellReport).observe(document.documentElement);if(document.body)new ResizeObserver(__cellReport).observe(document.body)}</' + '<' + '/script>'
+  const reporter = '<script>function __cellMeasure(){var b=document.body;return b?Math.max(b.offsetHeight,b.scrollHeight):0}function __cellReport(){try{parent.postMessage({__cellVisualHeight:__cellMeasure()},"*")}catch(e){}}window.addEventListener("load",function(){__cellReport();setTimeout(__cellReport,300);setTimeout(__cellReport,1200)});if(window.ResizeObserver){new ResizeObserver(__cellReport).observe(document.documentElement);if(document.body)new ResizeObserver(__cellReport).observe(document.body)}<' + '/script>'
   const withBase = content.includes('<head>')
     ? content.replace('<head>', `<head>${baseStyle}`)
     : content.includes('<html')
@@ -182,6 +183,47 @@ function HtmlVisual({ path, html }: { path?: string; html?: string }) {
   const srcDoc = withBase.includes('</body>') ? withBase.replace('</body>', `${reporter}</body>`) : `${withBase}${reporter}`
   return (
     <iframe ref={frameRef} title={path ?? 'visual'} sandbox="allow-scripts allow-same-origin" srcDoc={srcDoc} style={{ ...visualFrame, height }} />
+  )
+}
+
+function ImageVisual({ path, label, onPreview }: { path: string; label?: string; onPreview: (path: string) => void }) {
+  const [url, setUrl] = useState<string | null>(null)
+  const stat = platform().vfs.stat(path)
+  const stamp = stat ? `${stat.mtime}:${stat.size}` : 'missing'
+  useEffect(() => {
+    const bytes = platform().vfs.readBytes(path)
+    if (bytes === null || bytes.byteLength === 0) {
+      setUrl(null)
+      return
+    }
+    const ext = path.split('.').pop()?.toLowerCase() ?? 'png'
+    const mime = ext === 'svg' ? 'image/svg+xml' : ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : `image/${ext}`
+    const blobUrl = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mime }))
+    setUrl(blobUrl)
+    return () => URL.revokeObjectURL(blobUrl)
+  }, [path, stamp])
+
+  if (url === null) return null
+  return (
+    <VStack gap={1} style={{ alignItems: 'flex-start', maxWidth: '100%' }}>
+      <img
+        src={url}
+        alt={label ?? path.split('/').pop() ?? 'image'}
+        onClick={() => onPreview(path)}
+        style={{
+          maxWidth: '100%',
+          maxHeight: 520,
+          objectFit: 'contain',
+          borderRadius: 10,
+          border: '1px solid rgba(255,255,255,0.1)',
+          cursor: 'pointer',
+          display: 'block',
+        }}
+      />
+      <Text type="supporting" color="secondary" style={{ fontSize: 11 }}>
+        {label ?? path.split('/').pop()}
+      </Text>
+    </VStack>
   )
 }
 
@@ -388,10 +430,11 @@ const Transcript = memo(function Transcript({ entries, running, workspace, onPre
           return <ChatSystemMessage key={entry.id}>{entry.text}</ChatSystemMessage>
         }
         if (entry.kind === 'visual') {
+          const isImage = fileKind(entry.text) === 'image'
           return (
             <ChatMessage key={entry.id} sender="assistant">
               <Stack style={{ position: 'relative', width: '100%' }}>
-                <HtmlVisual path={entry.text} />
+                {isImage ? <ImageVisual path={entry.text} onPreview={onPreview} /> : <HtmlVisual path={entry.text} />}
                 <span style={{ position: 'absolute', top: 2, right: 2 }}>
                   <Button label="Expand visual" variant="ghost" size="sm" isIconOnly icon={<ArrowsPointingOutIcon width={13} />} onClick={() => onPreview(entry.text)} />
                 </span>
@@ -406,7 +449,9 @@ const Transcript = memo(function Transcript({ entries, running, workspace, onPre
                 part.kind === 'html'
                   ? [<HtmlVisual key={`${partIndex}-html`} html={part.text} />]
                   : splitFileRefs(part.text, resolveFile).map((ref, refIndex) =>
-                      ref.kind === 'file' ? (
+                      ref.kind === 'image' ? (
+                        <ImageVisual key={`${partIndex}-${refIndex}`} path={ref.path} label={ref.label} onPreview={onPreview} />
+                      ) : ref.kind === 'file' ? (
                         <FileChip key={`${partIndex}-${refIndex}`} path={ref.path} label={ref.label} onPreview={onPreview} />
                       ) : ref.text.trim() === '' ? null : (
                         <ChatMessageBubble key={`${partIndex}-${refIndex}`} variant="ghost">
@@ -686,16 +731,174 @@ function VoiceButton() {
   )
 }
 
-const MODEL_PRESETS: { provider: string; model: string; label: string }[] = [
-  { provider: 'meta', model: 'muse-spark-1.3-contributor', label: 'Muse Spark 1.3 Contributor' },
-  { provider: 'meta', model: 'muse-spark-1.3', label: 'Muse Spark 1.3' },
-  { provider: 'anthropic', model: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5' },
-  { provider: 'openai', model: 'gpt-4o', label: 'GPT-4o' },
-]
 const EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh']
+
+function activeLocalProvider(form: AgentConfigForm, localProviders: readonly LocalProviderConfig[]): LocalProviderConfig | undefined {
+  const norm = form.baseURL.trim().replace(/\/+$/, '')
+  if (!norm) return undefined
+  return localProviders.find((p) => norm === p.baseURL || norm.endsWith(p.baseURL) || norm === p.directBaseURL)
+}
+
+function formatContextK(ctx?: number): string {
+  if (!ctx || ctx <= 0) return ''
+  return ctx >= 1000 ? `${Math.round(ctx / 1000)}k ctx` : `${ctx} ctx`
+}
+
+function ModelPickerDialog({
+  isOpen,
+  onClose,
+  onOpenSettings,
+}: {
+  isOpen: boolean
+  onClose: () => void
+  onOpenSettings: () => void
+}) {
+  const state = useSyncExternalStore(agentStore.subscribe, agentStore.get)
+  const [query, setQuery] = useState('')
+  const form = state.config
+  const currentLocal = activeLocalProvider(form, state.localProviders)
+
+  useEffect(() => {
+    if (!isOpen) return
+    setQuery('')
+    if (state.availableModels.length === 0 && !state.modelsLoading) {
+      void agentActions.refreshModels()
+    }
+  }, [isOpen])
+
+  const needle = query.trim().toLowerCase()
+  const filtered = state.availableModels.filter((m) =>
+    needle === '' ||
+    m.id.toLowerCase().includes(needle) ||
+    m.label.toLowerCase().includes(needle) ||
+    (m.ownedBy?.toLowerCase().includes(needle) ?? false),
+  )
+  const exactInList = filtered.some((m) => m.id === query.trim())
+
+  const pickModel = (modelId: string) => {
+    agentActions.setConfig({ model: modelId })
+    agentActions.saveConfig()
+    onClose()
+  }
+
+  return (
+    <Dialog isOpen={isOpen} onOpenChange={(open) => { if (!open) onClose() }} purpose="form" width={560}>
+      <Layout
+        header={
+          <DialogHeader
+            title="Select model"
+            subtitle={
+              currentLocal
+                ? `${currentLocal.name} · loaded dynamically from provider API`
+                : `${form.provider}${form.baseURL ? ` (${form.baseURL})` : ''} · loaded dynamically from provider API`
+            }
+            hasDivider
+            onOpenChange={(open) => { if (!open) onClose() }}
+          />
+        }
+        content={
+          <LayoutContent padding={4}>
+            <VStack gap={3}>
+              {state.localProviders.length > 0 ? (
+                <VStack gap={1}>
+                  <Text type="supporting" color="secondary">Configured providers</Text>
+                  <HStack gap={1.5} wrap="wrap">
+                    {state.localProviders.map((lp) => {
+                      const selected = currentLocal?.id === lp.id
+                      return (
+                        <Button
+                          key={lp.id}
+                          label={lp.name}
+                          variant={selected ? 'primary' : 'secondary'}
+                          size="sm"
+                          onClick={() => agentActions.selectLocalProvider(lp.id)}
+                        />
+                      )
+                    })}
+                  </HStack>
+                </VStack>
+              ) : null}
+
+              <HStack gap={2} vAlign="end">
+                <StackItem style={{ flex: 1 }}>
+                  <TextInput
+                    label="Filter or enter model ID"
+                    value={query}
+                    onChange={setQuery}
+                    placeholder={state.availableModels.length > 0 ? `Search ${state.availableModels.length} live models…` : 'Type a model ID…'}
+                  />
+                </StackItem>
+                <Button
+                  label={state.modelsLoading ? 'Loading…' : 'Refresh'}
+                  variant="secondary"
+                  size="sm"
+                  isDisabled={state.modelsLoading}
+                  onClick={() => void agentActions.refreshModels(true)}
+                />
+              </HStack>
+
+              {state.modelsError ? (
+                <Text type="supporting" color="secondary">{state.modelsError}</Text>
+              ) : (
+                <Text type="supporting" color="secondary">
+                  {state.modelsLoading
+                    ? 'Fetching models from provider…'
+                    : state.availableModels.length > 0
+                      ? `Showing ${filtered.length} of ${state.availableModels.length} models`
+                      : 'No models returned yet — configure a provider or type a model ID above.'}
+                </Text>
+              )}
+
+              <VStack gap={1} style={{ maxHeight: 320, overflowY: 'auto', width: '100%' }}>
+                {filtered.map((m) => {
+                  const isActive = form.model === m.id
+                  const meta = [m.ownedBy, formatContextK(m.contextWindow)].filter(Boolean).join(' · ')
+                  return (
+                    <Button
+                      key={m.id}
+                      label={meta ? `${m.label} — ${meta}` : m.label}
+                      variant={isActive ? 'primary' : 'ghost'}
+                      size="sm"
+                      icon={isActive ? <CheckIcon width={14} /> : undefined}
+                      onClick={() => pickModel(m.id)}
+                    />
+                  )
+                })}
+                {query.trim() !== '' && !exactInList ? (
+                  <Button
+                    label={`Use "${query.trim()}"`}
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => pickModel(query.trim())}
+                  />
+                ) : null}
+              </VStack>
+
+              <HStack gap={2}>
+                <Button
+                  label="Provider & API settings…"
+                  variant="ghost"
+                  size="sm"
+                  icon={<Cog6ToothIcon width={14} />}
+                  onClick={() => {
+                    onClose()
+                    onOpenSettings()
+                  }}
+                />
+                <span style={{ flex: 1 }} />
+                <Button label="Close" variant="ghost" size="sm" onClick={onClose} />
+              </HStack>
+            </VStack>
+          </LayoutContent>
+        }
+      />
+    </Dialog>
+  )
+}
 
 function AgentComposer({ onOpenSettings }: { onOpenSettings: () => void }) {
   const state = useSyncExternalStore(agentStore.subscribe, agentStore.get)
+  const [modelPickerOpen, setModelPickerOpen] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const wrapRef = useRef<HTMLDivElement>(null)
   const wasRunning = useRef(false)
@@ -709,7 +912,12 @@ function AgentComposer({ onOpenSettings }: { onOpenSettings: () => void }) {
   }, [state.running, state.entries.length])
   const form = state.config
   const needsKey = !state.keyAvailable && form.provider !== 'compat'
-  const modelLabel = MODEL_PRESETS.find((preset) => preset.provider === form.provider && preset.model === form.model)?.label ?? (form.model || form.provider)
+  const currentLocal = activeLocalProvider(form, state.localProviders)
+  const matchedModel = state.availableModels.find((m) => m.id === form.model)
+  const activeModelText = matchedModel?.label ?? form.model
+  const modelLabel = activeModelText
+    ? (currentLocal ? `${currentLocal.name} · ${activeModelText}` : activeModelText)
+    : (currentLocal ? `${currentLocal.name} · Select model…` : 'Select model…')
 
   /** Binary files (images etc.) cannot ride in the text draft: they are
    * staged as bytes and land in the thread workspace on send, with their
@@ -790,19 +998,12 @@ function AgentComposer({ onOpenSettings }: { onOpenSettings: () => void }) {
         }
         footerActions={
           <HStack gap={1} vAlign="center" wrap="wrap">
-            <DropdownMenu
-              button={{ label: modelLabel, variant: 'ghost', size: 'sm', icon: <Logo size={14} /> }}
-              items={[
-                ...MODEL_PRESETS.map((preset) => ({
-                  label: preset.label,
-                  onClick: () => {
-                    agentActions.setConfig({ provider: preset.provider, model: preset.model })
-                    agentActions.saveConfig()
-                  },
-                })),
-                { type: 'divider' as const },
-                { label: 'Custom endpoint…', onClick: onOpenSettings },
-              ]}
+            <Button
+              label={modelLabel}
+              variant="ghost"
+              size="sm"
+              icon={<Logo size={14} />}
+              onClick={() => setModelPickerOpen(true)}
             />
             <DropdownMenu
               button={{ label: `Effort ${form.thinking}`, variant: 'ghost', size: 'sm' }}
@@ -824,6 +1025,11 @@ function AgentComposer({ onOpenSettings }: { onOpenSettings: () => void }) {
           </HStack>
         }
       />
+      <ModelPickerDialog
+        isOpen={modelPickerOpen}
+        onClose={() => setModelPickerOpen(false)}
+        onOpenSettings={onOpenSettings}
+      />
     </div>
   )
 }
@@ -839,6 +1045,9 @@ export function AgentHome({ onOpenWorkspace }: { onOpenWorkspace: () => void }) 
   const [storageLine, setStorageLine] = useState('Storage: checking…')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsDraft, setSettingsDraft] = useState<AgentConfigForm | null>(null)
+  const [draftModels, setDraftModels] = useState<readonly DiscoveredModel[]>([])
+  const [draftModelsLoading, setDraftModelsLoading] = useState(false)
+  const [draftModelsError, setDraftModelsError] = useState<string | null>(null)
   const [renameTarget, setRenameTarget] = useState<{ id: string; value: string } | null>(null)
   const [previewPath, setPreviewPath] = useState<string | null>(null)
   const [connectorsOpen, setConnectorsOpen] = useState(false)
@@ -852,9 +1061,39 @@ export function AgentHome({ onOpenWorkspace }: { onOpenWorkspace: () => void }) 
     agentActions.ensureTitles()
   }, [])
 
+  const loadDraftModels = async (draft: AgentConfigForm, force = false) => {
+    setDraftModelsLoading(true)
+    setDraftModelsError(null)
+    const lp = activeLocalProvider(draft, state.localProviders)
+    const res = await fetchProviderModels({
+      provider: draft.provider,
+      apiKey: draft.apiKey,
+      baseURL: draft.baseURL,
+      force,
+    })
+    const seen = new Set<string>()
+    const merged: DiscoveredModel[] = []
+    for (const m of [...res.models, ...(lp?.configuredModels ?? [])]) {
+      if (!seen.has(m.id)) {
+        seen.add(m.id)
+        merged.push(m)
+      }
+    }
+    setDraftModels(merged)
+    setDraftModelsLoading(false)
+    setDraftModelsError(res.error ?? null)
+    if (draft.model.trim() === '' && merged.length > 0) {
+      setSettingsDraft((prev) => (prev && prev.model.trim() === '' ? { ...prev, model: merged[0].id } : prev))
+    }
+  }
+
   const openSettings = () => {
-    setSettingsDraft({ ...state.config })
+    const initial = { ...state.config }
+    setSettingsDraft(initial)
+    setDraftModels(state.availableModels)
+    setDraftModelsError(state.modelsError)
     setSettingsOpen(true)
+    void loadDraftModels(initial)
     // storage health: is this browser keeping the workspace for good?
     void (async () => {
       try {
@@ -1110,24 +1349,83 @@ export function AgentHome({ onOpenWorkspace }: { onOpenWorkspace: () => void }) 
             <LayoutContent padding={4}>
               {settingsDraft !== null ? (
                 <VStack gap={3}>
+                  {state.localProviders.length > 0 ? (
+                    <Selector
+                      label="Configured local providers (~/.pi/agent/models.json)"
+                      value={activeLocalProvider(settingsDraft, state.localProviders)?.id ?? ''}
+                      onChange={(providerId) => {
+                        const hit = state.localProviders.find((p) => p.id === providerId)
+                        if (hit) {
+                          const next: AgentConfigForm = {
+                            ...settingsDraft,
+                            provider: hit.provider,
+                            model: hit.configuredModels[0]?.id ?? '',
+                            baseURL: hit.baseURL,
+                            apiKey: hit.apiKey,
+                          }
+                          setSettingsDraft(next)
+                          void loadDraftModels(next, true)
+                        }
+                      }}
+                      options={[
+                        { value: '', label: 'Select a configured provider…' },
+                        ...state.localProviders.map((p) => ({ value: p.id, label: `${p.name} (${p.directBaseURL})` })),
+                      ]}
+                    />
+                  ) : null}
                   <Selector
-                    label="Provider"
+                    label="API protocol"
                     value={settingsDraft.provider}
-                    onChange={(value) => setSettingsDraft({ ...settingsDraft, provider: value })}
+                    onChange={(value) => {
+                      const next = { ...settingsDraft, provider: value }
+                      setSettingsDraft(next)
+                      setDraftModels([])
+                      setDraftModelsError(null)
+                    }}
                     options={[
-                      { value: 'meta', label: 'Meta (Muse Spark)' },
-                      { value: 'anthropic', label: 'Anthropic' },
+                      { value: 'compat', label: 'OpenAI-compatible (/v1/chat/completions)' },
                       { value: 'openai', label: 'OpenAI' },
-                      { value: 'compat', label: 'OpenAI-compatible (baseURL)' },
+                      { value: 'anthropic', label: 'Anthropic' },
+                      { value: 'gemini', label: 'Google Gemini' },
+                      { value: 'meta', label: 'Meta Responses API' },
                     ]}
                   />
-                  <TextInput label="Model" value={settingsDraft.model} onChange={(value) => setSettingsDraft({ ...settingsDraft, model: value })} />
-                  {settingsDraft.provider === 'compat' ? (
-                    <TextInput label="Base URL" value={settingsDraft.baseURL} onChange={(value) => setSettingsDraft({ ...settingsDraft, baseURL: value })} />
+                  {settingsDraft.provider === 'compat' || settingsDraft.baseURL.trim() !== '' ? (
+                    <TextInput label="Base URL" value={settingsDraft.baseURL} onChange={(value) => setSettingsDraft({ ...settingsDraft, baseURL: value })} placeholder="https://api.example.com/v1" />
                   ) : null}
-                  <TextInput label="API key" type="password" value={settingsDraft.apiKey} onChange={(value) => setSettingsDraft({ ...settingsDraft, apiKey: value })} description={settingsDraft.provider === 'meta' ? 'Required in the browser — there is no host auth file here.' : undefined} />
+                  <TextInput label="API key" type="password" value={settingsDraft.apiKey} onChange={(value) => setSettingsDraft({ ...settingsDraft, apiKey: value })} />
+                  <HStack gap={2} vAlign="center">
+                    <Button
+                      label={draftModelsLoading ? 'Loading models…' : 'Fetch live models'}
+                      variant="secondary"
+                      size="sm"
+                      isDisabled={draftModelsLoading}
+                      onClick={() => void loadDraftModels(settingsDraft, true)}
+                    />
+                    <Text type="supporting" color="secondary">
+                      {draftModelsError
+                        ? draftModelsError
+                        : draftModels.length > 0
+                          ? `${draftModels.length} model(s) loaded from provider`
+                          : 'Click to query the provider’s /models endpoint'}
+                    </Text>
+                  </HStack>
+                  {draftModels.length > 0 ? (
+                    <Selector
+                      label="Available models (from provider)"
+                      value={draftModels.some((m) => m.id === settingsDraft.model) ? settingsDraft.model : ''}
+                      onChange={(value) => {
+                        if (value) setSettingsDraft({ ...settingsDraft, model: value })
+                      }}
+                      options={[
+                        { value: '', label: `Choose from ${draftModels.length} live models…` },
+                        ...draftModels.map((m) => ({ value: m.id, label: m.label })),
+                      ]}
+                    />
+                  ) : null}
+                  <TextInput label="Model ID" value={settingsDraft.model} onChange={(value) => setSettingsDraft({ ...settingsDraft, model: value })} placeholder="Select above or enter any model ID" />
                   <Selector
-                    label="Reasoning effort (meta)"
+                    label="Reasoning effort"
                     value={settingsDraft.thinking}
                     onChange={(value) => setSettingsDraft({ ...settingsDraft, thinking: value })}
                     options={EFFORTS.map((effort) => ({ value: effort, label: effort === 'off' ? 'Off' : effort[0].toUpperCase() + effort.slice(1) }))}
@@ -1149,6 +1447,7 @@ export function AgentHome({ onOpenWorkspace }: { onOpenWorkspace: () => void }) 
                       onClick={() => {
                         agentActions.setConfig(settingsDraft)
                         agentActions.saveConfig()
+                        void agentActions.refreshModels()
                         setSettingsOpen(false)
                       }}
                     />

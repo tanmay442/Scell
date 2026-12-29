@@ -68,9 +68,30 @@ function releasePythonWorker(worker: Worker, pooled: boolean, healthy: boolean):
 }
 
 export async function pythonCommand(vfs: Vfs, args: string[], opts: { cwd: string; env?: Map<string, string>; stdin?: string; progress?: (line: string) => void }): Promise<CommandResult> {
-  if (args[0] === '--version' || args[0] === '-V') {
-    return { stdout: 'Python 3.12.7\n', stderr: '', exitCode: 0 }
+  // Parse standard CPython CLI flags before the script / -c / -m target
+  let idx = 0
+  let unbuffered = false
+  while (idx < args.length) {
+    const a = args[idx]
+    if (a === '--version' || a === '-V') {
+      return { stdout: 'Python 3.14.2\n', stderr: '', exitCode: 0 }
+    }
+    if (a === '-u') { unbuffered = true; idx++; continue }
+    if (a === '-B' || a === '-O' || a === '-OO' || a === '-E' || a === '-I' || a === '-s' || a === '-S' || a === '-P' || a === '-q') {
+      idx++
+      continue
+    }
+    if (a === '-W' || a === '-X') {
+      idx += 2
+      continue
+    }
+    if (a.startsWith('-W') || a.startsWith('-X')) {
+      idx++
+      continue
+    }
+    break
   }
+  const rest = args.slice(idx)
 
   let code: string
   let entry: string
@@ -86,18 +107,31 @@ export async function pythonCommand(vfs: Vfs, args: string[], opts: { cwd: strin
   }
   let programStdin = stdinBytesOf(opts.stdin ?? '')
 
-  if (args[0] === '-c') {
-    code = args[1] ?? ''
+  if (rest[0] === '-c') {
+    code = rest[1] ?? ''
     if (code === '') return { stdout: '', stderr: 'python: -c: argument required\n', exitCode: 1 }
     entry = '-c'
-    argv.push(...args.slice(2))
-  } else if (args[0] === '-' || args[0] === undefined) {
+    argv.push(...rest.slice(2))
+  } else if (rest[0] === '-m') {
+    const modName = rest[1] ?? ''
+    if (modName === '') return { stdout: '', stderr: 'python: -m: module name required\n', exitCode: 1 }
+    const modArgs = rest.slice(2)
+    if (modName === 'pip') {
+      return pipCommand(vfs, modArgs, opts)
+    }
+    code = `import runpy as _runpy, sys as _sys\n_sys.argv = [${JSON.stringify(modName)}, ...]\n`.replace(
+      '...',
+      modArgs.map((a) => JSON.stringify(a)).join(', '),
+    ) + `_runpy.run_module(${JSON.stringify(modName)}, run_name='__main__', alter_sys=True)\n`
+    entry = '-m'
+    argv.push(...modArgs)
+  } else if (rest[0] === '-' || rest[0] === undefined) {
     // read the program from stdin (piped scripts)
     // just-bash stdin is a ByteString: one char per byte (latin1)
     const stdinText = opts.stdin ?? ''
     if (stdinText.trim() === '') {
       return {
-        stdout: 'Python 3.12.7 (main, Oct  1 2024, 00:00:00) [Wasm SIMD] on linux\nType "help", "copyright", "credits" or "license" for more information.\n',
+        stdout: 'Python 3.14.2 (main, Dec  8 2025, 00:00:00) [GCC 13.3.0] on linux\nType "help", "copyright", "credits" or "license" for more information.\n',
         stderr: '',
         exitCode: 0,
       }
@@ -106,7 +140,7 @@ export async function pythonCommand(vfs: Vfs, args: string[], opts: { cwd: strin
     entry = '-'
     programStdin = new Uint8Array(0)
   } else {
-    const scriptArg = args[0]
+    const scriptArg = rest[0]
     entry = scriptArg.startsWith('/') ? scriptArg : `${opts.cwd}/${scriptArg}`.replace(/\/{2,}/g, '/')
     const text = vfs.read(entry)
     if (text !== null) {
@@ -118,14 +152,14 @@ export async function pythonCommand(vfs: Vfs, args: string[], opts: { cwd: strin
       }
       code = utf8Lossy.decode(bytes)
     }
-    argv.push(...args.slice(1))
+    argv.push(...rest.slice(1))
   }
 
   const env: Record<string, string> = {}
   for (const [key, value] of opts.env ?? new Map<string, string>()) {
     if (key !== 'MPLBACKEND') env[key] = value
   }
-  if (env.PYTHONUNBUFFERED === undefined) env.PYTHONUNBUFFERED = '1'
+  if (unbuffered || env.PYTHONUNBUFFERED === undefined) env.PYTHONUNBUFFERED = '1'
 
   let worker: Worker
   let pooled: boolean
@@ -243,4 +277,160 @@ export async function pythonCommand(vfs: Vfs, args: string[], opts: { cwd: strin
       [payload.buffer.buffer as ArrayBuffer],
     )
   })
+}
+
+/** Curated package catalog visible to `pip list` / `pip freeze` / `pip show` / `pip install`. */
+const PIP_CATALOG: Record<string, { version: string; importName: string }> = {
+  numpy: { version: '2.4.6', importName: 'numpy' },
+  pandas: { version: '3.0.2', importName: 'pandas' },
+  scipy: { version: '1.18.0', importName: 'scipy' },
+  matplotlib: { version: '3.10.8', importName: 'matplotlib' },
+  seaborn: { version: '0.13.2', importName: 'seaborn' },
+  'scikit-learn': { version: '1.8.0', importName: 'sklearn' },
+  statsmodels: { version: '0.14.6', importName: 'statsmodels' },
+  sympy: { version: '1.14.0', importName: 'sympy' },
+  duckdb: { version: '1.5.1', importName: 'duckdb' },
+  pillow: { version: '12.2.0', importName: 'PIL' },
+  imageio: { version: '2.37.3', importName: 'imageio' },
+  'scikit-image': { version: '0.26.0', importName: 'skimage' },
+  'opencv-python': { version: '4.11.0.86', importName: 'cv2' },
+  pypdf: { version: '7.4.2', importName: 'pypdf' },
+  pypdf2: { version: '7.4.2', importName: 'pypdf' },
+  fpdf2: { version: '2.9.0', importName: 'fpdf' },
+  reportlab: { version: '5.2.0', importName: 'reportlab' },
+  'pdfminer.six': { version: '20260107', importName: 'pdfminer' },
+  pdfplumber: { version: '0.11.11', importName: 'pdfplumber' },
+  openpyxl: { version: '3.1.5', importName: 'openpyxl' },
+  'et-xmlfile': { version: '2.0.0', importName: 'et_xmlfile' },
+  xlsxwriter: { version: '3.3.7', importName: 'xlsxwriter' },
+  'python-docx': { version: '1.2.0', importName: 'docx' },
+  'python-pptx': { version: '1.0.2', importName: 'pptx' },
+  lxml: { version: '6.1.3', importName: 'lxml' },
+  beautifulsoup4: { version: '4.14.3', importName: 'bs4' },
+  pyyaml: { version: '6.0.3', importName: 'yaml' },
+  tabulate: { version: '0.10.0', importName: 'tabulate' },
+  markdown: { version: '3.11.5', importName: 'markdown' },
+  qrcode: { version: '8.3.1', importName: 'qrcode' },
+  svgwrite: { version: '1.4.3', importName: 'svgwrite' },
+  defusedxml: { version: '0.7.1', importName: 'defusedxml' },
+  'python-dotenv': { version: '1.2.5', importName: 'dotenv' },
+  fonttools: { version: '4.62.1', importName: 'fontTools' },
+  cryptography: { version: '47.0.0', importName: 'cryptography' },
+  'charset-normalizer': { version: '3.4.7', importName: 'charset_normalizer' },
+  'typing-extensions': { version: '4.15.0', importName: 'typing_extensions' },
+  'python-dateutil': { version: '2.9.0', importName: 'dateutil' },
+  networkx: { version: '3.4.2', importName: 'networkx' },
+  jinja2: { version: '3.1.6', importName: 'jinja2' },
+  pydantic: { version: '2.10.6', importName: 'pydantic' },
+  sqlalchemy: { version: '2.0.38', importName: 'sqlalchemy' },
+  nltk: { version: '3.9.1', importName: 'nltk' },
+  requests: { version: '2.32.3', importName: 'requests' },
+  regex: { version: '2024.11.6', importName: 'regex' },
+}
+
+function normalizePipSpec(spec: string): string {
+  return spec
+    .trim()
+    .replace(/\[.*\]/, '')
+    .replace(/[=<>!~].*$/, '')
+    .trim()
+    .toLowerCase()
+    .replace(/_/g, '-')
+}
+
+/** Realistic Linux `pip` / `pip3` / `python3 -m pip` CLI backed by the isolate's Python runtime. */
+export async function pipCommand(
+  vfs: Vfs,
+  args: string[],
+  opts: { cwd: string; env?: Map<string, string>; progress?: (line: string) => void },
+): Promise<CommandResult> {
+  const sub = args[0] ?? '--help'
+  if (sub === '--version' || sub === '-V') {
+    return { stdout: 'pip 24.3.1 from /usr/lib/python3/dist-packages/pip (python 3.14)\n', stderr: '', exitCode: 0 }
+  }
+  if (sub === 'list') {
+    const rows = Object.entries(PIP_CATALOG)
+      .filter(([name]) => name !== 'pypdf2')
+      .sort(([a], [b]) => a.localeCompare(b))
+    const header = 'Package              Version\n-------------------- -----------\n'
+    const body = rows.map(([name, info]) => `${name.padEnd(20)} ${info.version}`).join('\n')
+    return { stdout: `${header}${body}\n`, stderr: '', exitCode: 0 }
+  }
+  if (sub === 'freeze') {
+    const rows = Object.entries(PIP_CATALOG)
+      .filter(([name]) => name !== 'pypdf2')
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, info]) => `${name}==${info.version}`)
+    return { stdout: `${rows.join('\n')}\n`, stderr: '', exitCode: 0 }
+  }
+  if (sub === 'show') {
+    const targets = args.slice(1).filter((a) => !a.startsWith('-'))
+    const blocks: string[] = []
+    for (const raw of targets) {
+      const key = normalizePipSpec(raw)
+      const entry = PIP_CATALOG[key]
+      if (!entry) return { stdout: '', stderr: `WARNING: Package(s) not found: ${raw}\n`, exitCode: 1 }
+      blocks.push(`Name: ${key}\nVersion: ${entry.version}\nLocation: /usr/lib/python3/dist-packages\n`)
+    }
+    return { stdout: blocks.join('---\n'), stderr: '', exitCode: blocks.length > 0 ? 0 : 1 }
+  }
+  if (sub === 'install') {
+    const specs: string[] = []
+    let quiet = false
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i]
+      if (a === '-q' || a === '--quiet') { quiet = true; continue }
+      if (a === '-r' || a === '--requirement') {
+        const reqArg = args[++i]
+        if (!reqArg) return { stdout: '', stderr: 'ERROR: -r requires a filename\n', exitCode: 1 }
+        const reqPath = reqArg.startsWith('/') ? reqArg : `${opts.cwd}/${reqArg}`.replace(/\/{2,}/g, '/')
+        const text = vfs.read(reqPath)
+        if (text === null) return { stdout: '', stderr: `ERROR: Could not open requirements file: [Errno 2] No such file or directory: '${reqArg}'\n`, exitCode: 1 }
+        for (const line of text.split('\n')) {
+          const clean = line.replace(/#.*$/, '').trim()
+          if (clean !== '' && !clean.startsWith('-')) specs.push(clean)
+        }
+        continue
+      }
+      if (a.startsWith('-')) continue
+      specs.push(a)
+    }
+    if (specs.length === 0) {
+      return { stdout: '', stderr: 'ERROR: You must give at least one requirement to install\n', exitCode: 1 }
+    }
+    const imports: string[] = []
+    const resolvedNames: string[] = []
+    for (const raw of specs) {
+      const key = normalizePipSpec(raw)
+      const hit = PIP_CATALOG[key]
+      if (hit) {
+        imports.push(hit.importName)
+        resolvedNames.push(`${key}-${hit.version}`)
+      } else {
+        // Still attempt direct import resolution inside Python (Pyodide has 350+ packages)
+        const mod = key.replace(/-/g, '_')
+        imports.push(mod)
+        resolvedNames.push(key)
+      }
+    }
+    const probeCode = imports.map((m) => `import ${m}`).join('\n')
+    const res = await pythonCommand(vfs, ['-c', probeCode], { cwd: opts.cwd, env: opts.env, progress: opts.progress })
+    if (res.exitCode !== 0) {
+      return {
+        stdout: '',
+        stderr: `ERROR: Could not find a version that satisfies the requirement ${specs.join(' ')}\nERROR: No matching distribution found for ${specs[0]}\n`,
+        exitCode: 1,
+      }
+    }
+    return {
+      stdout: quiet ? '' : `Requirement already satisfied / installed: ${resolvedNames.join(' ')}\n`,
+      stderr: '',
+      exitCode: 0,
+    }
+  }
+  return {
+    stdout: 'Usage:\n  pip <command> [options]\n\nCommands:\n  install   Install packages.\n  list      List installed packages.\n  freeze    Output installed packages in requirements format.\n  show      Show information about installed packages.\n',
+    stderr: '',
+    exitCode: sub === '--help' || sub === '-h' ? 0 : 1,
+  }
 }

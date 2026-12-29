@@ -83,10 +83,10 @@ export { count, shout }
 `,
   [`${HOME}/.cell/commands/commit.md`]: `Review git status and git diff, stage the files that belong together, and commit with a clear imperative message. Verify with git log --oneline -3.\n`,
   [`${HOME}/.cell/commands/preview.md`]: `Run cell preview for this project and verify it bundles and renders. Report bundler errors and fix missing installs.\n`,
-  [`${HOME}/.cell/agent.json`]: `{ "provider": "meta", "model": "muse-spark-1.3-contributor", "permission": "full" }\n`,
+  [`${HOME}/.cell/agent.json`]: `{ "provider": "compat", "model": "", "permission": "full" }\n`,
   [`${HOME}/.gitconfig`]: `[user]
-	name = Cell User
-	email = user@cell.local
+	name = Developer
+	email = dev@devbox.local
 [core]
 	autocrlf = false
 `,
@@ -96,8 +96,7 @@ if [ -f "$HOME/.bashrc" ]; then
   . "$HOME/.bashrc"
 fi
 `,
-  [`${HOME}/.bashrc`]: `# ~/.bashrc — sourced for every interactive shell
-# (in Cell: executed in front of every command, so exports apply everywhere)
+  [`${HOME}/.bashrc`]: `# ~/.bashrc: executed by bash(1) for interactive shells
 
 # history and session behaviour
 HISTSIZE=1000
@@ -129,7 +128,6 @@ alias grep='grep --color=auto'
 alias df='df -h'
 alias free='free -m'
 
-# prompt (informational; Cell renders its own)
 PS1='\\u@\\h:\\w\\$ '
 `,
 }
