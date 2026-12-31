@@ -555,8 +555,8 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
             ...(opts.chatId !== undefined ? { chatId: opts.chatId } : {}),
             ...(opts.threadId !== undefined ? { threadId: opts.threadId } : {}),
             onSession: (id) => {
+              // Keep child session id local so subagents never overwrite the parent's thread-session binding
               childSessionId = id
-              opts.onSession?.(id)
             },
           })
           // on failure report the transcript tail, not just stderr: a
@@ -833,9 +833,9 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
     const activePlan = readPlan(vfs, id)
     const activePlanText = activePlan ? formatPlan(activePlan) : null
     const { summary, usedFallback } = await summarizeTurnsStructured(activeConfig, older, activePlanText, opts.signal)
-    applyCompaction(state, activeConfig.provider, summary, recent, rebuildState)
+    const keptRecent = applyCompaction(state, activeConfig.provider, summary, recent, rebuildState)
     readToolCache.clear()
-    turns = [{ role: 'user', text: summary }, ...recent]
+    turns = [{ role: 'user', text: summary }, ...keptRecent]
     compactionsCount++
     transcript.push(
       usedFallback
@@ -846,6 +846,7 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
   }
 
   let lastCompactStep = -10
+  let consecutiveTruncations = 0
   for (let step = 1; step <= maxSteps; step++) {
     if (opts.signal?.aborted) {
       transcript.push('agent: stopped by user')
@@ -956,8 +957,15 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
     if (model.text.trim().length > 0) transcript.push(`⏺ ${clip(redactSecrets(model.text.trim()), 4)}`)
 
     if (model.truncated) {
-      // max_tokens cut the turn mid-stream: partial tool calls would
-      // execute with made-up arguments, so discard them and ask to continue
+      consecutiveTruncations++
+      if (consecutiveTruncations > 3) {
+        transcript.push('agent ✗ model output truncated repeatedly without completing — stopping')
+        persist(step, true)
+        await hooks?.sessionEnd?.({ sessionId: id, exitCode: 1, steps: step, toolCalls: toolCallsCount, compactions: compactionsCount })
+        return formatResult(1, model.text.trim(), 'model output truncated repeatedly without completing')
+      }
+      // max_tokens or premature reasoning-only stream cut the turn mid-stream:
+      // partial tool calls would execute with made-up arguments, so discard them and ask to continue
       transcript.push('agent: model output truncated — continuing briefly')
       turns.push({ role: 'assistant', text: model.text })
       if (model.text.trim() !== '') {
@@ -982,6 +990,7 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
       continue
     }
 
+    consecutiveTruncations = 0
     if (model.calls.length === 0) {
       transcript.push('agent: model returned nothing runnable — stopping')
       persist(step, true)
@@ -1180,11 +1189,15 @@ function recordAssistantMessage(state: ProviderState, provider: ProviderKind, te
     state.openaiMessages.push({
       role: 'assistant',
       content: text.trim() || null,
-      tool_calls: calls.map((call) => ({
-        id: call.id,
-        type: 'function',
-        function: { name: call.name, arguments: JSON.stringify(call.input) },
-      })),
+      ...(calls.length > 0
+        ? {
+            tool_calls: calls.map((call) => ({
+              id: call.id,
+              type: 'function',
+              function: { name: call.name, arguments: JSON.stringify(call.input) },
+            })),
+          }
+        : {}),
     } as never)
   } else if (provider === 'gemini') {
     const parts: Record<string, unknown>[] = []

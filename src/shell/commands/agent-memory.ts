@@ -147,9 +147,15 @@ export function syncMemoryMarkdown(vfs: Vfs): void {
 function normalizeTokens(text: string): Set<string> {
   const words = text
     .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((w) => w.length >= 2)
+    .split(/[^a-z0-9_.-]+/)
+    .map((w) => w.replace(/^[._-]+|[._-]+$/g, ''))
+    .filter((w) => w.length >= 1)
   return new Set(words)
+}
+
+function numericSignature(text: string): string {
+  const nums = text.match(/\d+(?:\.\d+)?/g)
+  return nums ? nums.join(',') : ''
 }
 
 function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
@@ -229,9 +235,13 @@ export function saveMemoryFact(
     return { ok: true, total: facts.length, id: dup.id ?? 'existing', duplicateOf: dup.id ?? 'existing' }
   }
   const tokens = normalizeTokens(clean)
-  if (tokens.size >= 3) {
+  const cleanNums = numericSignature(clean)
+  if (tokens.size >= 4) {
     const near = facts.find(
-      (f) => (f.category ?? 'fact') === category && jaccardSimilarity(tokens, normalizeTokens(f.text)) >= 0.75,
+      (f) =>
+        (f.category ?? 'fact') === category &&
+        numericSignature(f.text) === cleanNums &&
+        jaccardSimilarity(tokens, normalizeTokens(f.text)) >= 0.75,
     )
     if (near) {
       return { ok: true, total: facts.length, id: near.id ?? 'existing', duplicateOf: near.id ?? 'existing' }

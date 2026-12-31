@@ -1,7 +1,7 @@
 import type { Vfs } from '../src/vfs/types'
 
 const CONFIG_PATH = '/home/user/.cell/agent.json'
-const ALLOWED_PROVIDERS = ['meta', 'anthropic', 'openai', 'compat']
+const ALLOWED_PROVIDERS = ['meta', 'anthropic', 'openai', 'gemini', 'compat']
 
 export function ensureAgentConfig(vfs: Vfs): void {
   if (vfs.exists(CONFIG_PATH)) return
@@ -18,6 +18,6 @@ export function ensureAgentConfig(vfs: Vfs): void {
   const config: Record<string, string> = { provider }
   if (model !== '') config.model = model
   if (apiKey !== '') config.apiKey = apiKey
-  if (provider === 'compat' && baseURL !== '') config.baseURL = baseURL
+  if (baseURL !== '') config.baseURL = baseURL
   vfs.write(CONFIG_PATH, `${JSON.stringify(config, null, 2)}\n`)
 }

@@ -215,7 +215,7 @@ export function applyCompaction(
   summary: string,
   recent: SessionTurn[],
   rebuild: (state: ProviderState, provider: ProviderKind, turns: SessionTurn[], responseId: string | null) => void,
-): void {
+): SessionTurn[] {
   state.anthropicMessages = [{ role: 'user', content: summary }]
   state.openaiMessages = [{ role: 'user', content: summary }]
   state.geminiContents = [{ role: 'user', parts: [{ text: summary }] }]
@@ -223,9 +223,11 @@ export function applyCompaction(
   state.metaPendingUser = null
   state.metaPendingOutputs = null
   state.metaFirstInput = { role: 'user', content: [{ type: 'input_text', text: summary }] }
-  if (recent.length > 0 && provider !== 'meta') {
-    let start = 0
-    while (start < recent.length && recent[start].role === 'tool') start++
-    if (start < recent.length) rebuild(state, provider, recent.slice(start), null)
+  let start = 0
+  while (start < recent.length && recent[start].role === 'tool') start++
+  const trimmedRecent = recent.slice(start)
+  if (trimmedRecent.length > 0 && provider !== 'meta') {
+    rebuild(state, provider, trimmedRecent, null)
   }
+  return trimmedRecent
 }

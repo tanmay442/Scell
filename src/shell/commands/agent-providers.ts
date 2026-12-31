@@ -731,7 +731,7 @@ async function callAnthropic(
         ...(thinkingBudget !== undefined ? { thinking: { type: 'enabled', budget_tokens: thinkingBudget } } : {}),
         system: [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }],
         messages,
-        tools: toAnthropicTools(entries),
+        ...(entries.length > 0 ? { tools: toAnthropicTools(entries) } : {}),
         ...(wantStream ? { stream: true } : {}),
       }),
     })
@@ -770,10 +770,13 @@ async function readOpenAIStream(
   response: Response,
   onProgress: (line: string) => void,
   onActivity?: () => void,
-): Promise<ModelTurn> {
+): Promise<ModelTurn | { error: string }> {
   const textParts: string[] = []
   const toolAcc = new Map<number, { id: string; name: string; args: string }>()
   let finishReason = ''
+  let sawDone = false
+  let sawReasoning = false
+  let sawAnyChunk = false
   let usage: TokenUsage | undefined
   let streamed = 0
   let capped = false
@@ -781,13 +784,19 @@ async function readOpenAIStream(
   const consumeLine = (line: string) => {
     if (!line.startsWith('data:')) return
     const payload = line.slice(5).trim()
-    if (!payload || payload === '[DONE]') return
+    if (!payload) return
+    if (payload === '[DONE]') {
+      sawDone = true
+      return
+    }
     let ev: {
       choices?: Array<{
         finish_reason?: string | null
         delta?: {
           content?: string | null
-          tool_calls?: Array<{ index?: number; id?: string; function?: { name?: string; arguments?: string } }>
+          reasoning?: string | null
+          reasoning_content?: string | null
+          tool_calls?: Array<{ index?: number; id?: string; function?: { name?: string; arguments?: string | Record<string, unknown> } }>
         }
       }>
       usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } }
@@ -797,6 +806,7 @@ async function readOpenAIStream(
     } catch {
       return
     }
+    sawAnyChunk = true
     if (ev.usage) {
       usage = {
         inputTokens: ev.usage.prompt_tokens ?? 0,
@@ -809,6 +819,12 @@ async function readOpenAIStream(
     if (ch.finish_reason) finishReason = ch.finish_reason
     const delta = ch.delta
     if (!delta) return
+    if (
+      (typeof delta.reasoning === 'string' && delta.reasoning.length > 0) ||
+      (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0)
+    ) {
+      sawReasoning = true
+    }
     if (typeof delta.content === 'string' && delta.content.length > 0) {
       textParts.push(delta.content)
       if (!capped) {
@@ -830,7 +846,10 @@ async function readOpenAIStream(
         }
         if (tc.id) acc.id = tc.id
         if (tc.function?.name) acc.name += tc.function.name
-        if (tc.function?.arguments) acc.args += tc.function.arguments
+        if (typeof tc.function?.arguments === 'string') acc.args += tc.function.arguments
+        else if (tc.function?.arguments && typeof tc.function.arguments === 'object') {
+          acc.args += JSON.stringify(tc.function.arguments)
+        }
       }
     }
   }
@@ -870,7 +889,17 @@ async function readOpenAIStream(
       return { id: tc.id || `call_${idx}`, name: tc.name, input }
     })
 
-  return { text: textParts.join(''), calls, truncated: finishReason === 'length', usage }
+  const text = textParts.join('')
+  if (!sawDone && !finishReason && text.trim() === '' && calls.length === 0) {
+    if (sawReasoning) {
+      return { text: '', calls: [], truncated: true, usage }
+    }
+    if (sawAnyChunk) {
+      return { error: 'stream ended prematurely without finish_reason or output' }
+    }
+  }
+
+  return { text, calls, truncated: finishReason === 'length', usage }
 }
 
 async function callOpenAI(
@@ -903,20 +932,38 @@ async function callOpenAI(
         : { max_tokens: config.maxOutputTokens }
       : {}
   try {
-    const response = await fetchWithRetry(url, {
+    const buildBody = (includeStreamOptions: boolean) =>
+      JSON.stringify({
+        model: config.model,
+        messages: [{ role: 'system', content: systemPrompt }, ...state.openaiMessages],
+        ...(entries.length > 0 ? { tools: toOpenAITools(entries) } : {}),
+        ...tokenLimitField,
+        ...(reasoningEffort !== undefined ? { reasoning_effort: reasoningEffort } : {}),
+        ...(wantStream
+          ? { stream: true, ...(includeStreamOptions ? { stream_options: { include_usage: true } } : {}) }
+          : {}),
+      })
+    let response = await fetchWithRetry(url, {
       method: 'POST',
       signal: guard.signal,
       headers,
-      body: JSON.stringify({
-        model: config.model,
-        messages: [{ role: 'system', content: systemPrompt }, ...state.openaiMessages],
-        tools: toOpenAITools(entries),
-        ...tokenLimitField,
-        ...(reasoningEffort !== undefined ? { reasoning_effort: reasoningEffort } : {}),
-        ...(wantStream ? { stream: true, ...(config.provider === 'openai' ? { stream_options: { include_usage: true } } : {}) } : {}),
-      }),
+      body: buildBody(wantStream),
     })
     guard.touch()
+    if (!response.ok && wantStream && response.status === 400 && config.provider === 'compat') {
+      const errText = await response.text()
+      if (/stream_options/i.test(errText)) {
+        response = await fetchWithRetry(url, {
+          method: 'POST',
+          signal: guard.signal,
+          headers,
+          body: buildBody(false),
+        })
+        guard.touch()
+      } else {
+        return { error: `${config.provider} ${response.status}: ${redactSecrets(errText.slice(0, 300))}` }
+      }
+    }
     if (!response.ok) {
       return { error: `${config.provider} ${response.status}: ${redactSecrets((await response.text()).slice(0, 300))}` }
     }
@@ -926,13 +973,18 @@ async function callOpenAI(
     }
     const data = (await response.json()) as {
       usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } }
-      choices: { finish_reason?: string; message: { content?: string | null; tool_calls?: { id: string; function: { name: string; arguments: string } }[] } }[]
+      choices: { finish_reason?: string; message: { content?: string | null; tool_calls?: { id: string; function: { name: string; arguments: string | Record<string, unknown> } }[] } }[]
     }
     const message = data.choices[0]?.message
     const calls = (message?.tool_calls ?? []).map((call) => {
       let input: Record<string, unknown> = {}
       try {
-        input = JSON.parse(call.function.arguments) as Record<string, unknown>
+        input =
+          typeof call.function.arguments === 'string'
+            ? (JSON.parse(call.function.arguments) as Record<string, unknown>)
+            : call.function.arguments && typeof call.function.arguments === 'object'
+              ? call.function.arguments
+              : {}
       } catch {
         input = {}
       }
@@ -949,6 +1001,21 @@ async function callOpenAI(
   } finally {
     guard.dispose()
   }
+}
+
+function coalesceGeminiContents(
+  contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }>,
+): Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> {
+  const out: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> = []
+  for (const item of contents) {
+    const prev = out[out.length - 1]
+    if (prev && prev.role === item.role) {
+      out[out.length - 1] = { role: prev.role, parts: [...prev.parts, ...item.parts] }
+    } else {
+      out.push(item)
+    }
+  }
+  return out
 }
 
 /** Native Google Gemini v1beta transport (supports streaming SSE + tool calling + vision). */
@@ -982,7 +1049,7 @@ async function callGemini(
       },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents: state.geminiContents,
+        contents: coalesceGeminiContents(state.geminiContents),
         ...(tools ? { tools } : {}),
         generationConfig: {
           maxOutputTokens: config.maxOutputTokens ?? 8192,

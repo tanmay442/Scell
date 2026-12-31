@@ -1675,10 +1675,14 @@ export async function runTool(deps: RunToolDeps, call: ToolCall): Promise<ToolRe
             ...(typeof item?.maxSteps === 'number' && Number.isFinite(item.maxSteps) ? { maxSteps: Math.min(20, Math.max(1, Math.floor(item.maxSteps))) } : {}),
           }
           const t0 = Date.now()
-          const sub = await deps.delegate!(task, delOpts)
-          const ms = Date.now() - t0
-          if ('error' in sub) return { idx, role, ok: false, ms, output: sub.error }
-          return { idx, role, ok: true, steps: sub.steps, ms, output: sub.text }
+          try {
+            const sub = await deps.delegate!(task, delOpts)
+            const ms = Date.now() - t0
+            if ('error' in sub) return { idx, role, ok: false, ms, output: sub.error }
+            return { idx, role, ok: true, steps: sub.steps, ms, output: sub.text }
+          } catch (err) {
+            return { idx, role, ok: false, ms: Date.now() - t0, output: err instanceof Error ? err.message : String(err) }
+          }
         }),
       )
       const okCount = results.filter((r) => r.ok).length
