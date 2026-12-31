@@ -87,15 +87,17 @@ export async function viteCommand(vfs: Vfs, args: string[], opts: { cwd: string 
     if (vfs.isDir(outDir)) vfs.delete(outDir)
     vfs.mkdir(`${outDir}/assets`)
 
-    const scriptRe = /<script\b[^>]*\btype=["']module["'][^>]*\bsrc=["']([^"']+)["'][^>]*>\s*<\/script>/gi
+    const scriptRe = /<script\b([^>]*)>\s*<\/script>/gi
     const emittedRows: Array<{ file: string; size: number; gzip: number }> = []
     let outHtml = html
-    const matches = [...html.matchAll(scriptRe)]
+    const matches = [...html.matchAll(scriptRe)].filter((m) => /\btype=["']module["']/i.test(m[1]) && /\bsrc=["']([^"']+)["']/i.test(m[1]))
     const collectedCss: string[] = []
     let usedTailwind = false
 
     for (const m of matches) {
-      const rawSrc = m[1]
+      const srcMatch = /\bsrc=["']([^"']+)["']/i.exec(m[1])
+      if (!srcMatch) continue
+      const rawSrc = srcMatch[1]
       const entryPath = rawSrc.startsWith('/')
         ? vfsPath.join(projectDir, rawSrc)
         : vfsPath.normalize(`${projectDir}/${rawSrc}`)
@@ -115,7 +117,8 @@ export async function viteCommand(vfs: Vfs, args: string[], opts: { cwd: string 
       const jsBytes = new TextEncoder().encode(built.js)
       emittedRows.push({ file: `${outDirArg}/${jsRel}`, size: jsBytes.byteLength, gzip: gzipSync(jsBytes).byteLength })
       const prefix = base.endsWith('/') ? base : `${base}/`
-      outHtml = outHtml.replace(m[0], `<script type="module" crossorigin src="${prefix}${jsRel}"></script>`)
+      const replacement = `<script type="module" crossorigin src="${prefix}${jsRel}"></script>`
+      outHtml = outHtml.replace(m[0], () => replacement)
       if (built.css.trim() !== '') collectedCss.push(built.css)
       if (built.tailwind) usedTailwind = true
     }
@@ -341,7 +344,7 @@ suites.push(currentSuite);
 
 function describe(name, fn) {
   const prev = currentSuite;
-  const s = { name: prev.name ? prev.name + ' > ' + name : name, tests: [], beforeAll: [], afterAll: [], beforeEach: [], afterEach: [] };
+  const s = { name: prev.name ? prev.name + ' > ' + name : name, parent: prev, tests: [], beforeAll: [], afterAll: [], beforeEach: [], afterEach: [] };
   suites.push(s);
   currentSuite = s;
   try { fn(); } finally { currentSuite = prev; }
@@ -361,6 +364,23 @@ function afterEach(fn) { currentSuite.afterEach.push(fn); }
 function deepEq(a, b) {
   if (Object.is(a, b)) return true;
   if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') return false;
+  if (a instanceof Date || b instanceof Date) return a instanceof Date && b instanceof Date && Object.is(a.getTime(), b.getTime());
+  if (a instanceof RegExp || b instanceof RegExp) return a instanceof RegExp && b instanceof RegExp && a.source === b.source && a.flags === b.flags;
+  if (a instanceof Uint8Array || b instanceof Uint8Array) {
+    if (!(a instanceof Uint8Array && b instanceof Uint8Array) || a.byteLength !== b.byteLength) return false;
+    for (let i = 0; i < a.byteLength; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+  if (a instanceof Map || b instanceof Map) {
+    if (!(a instanceof Map && b instanceof Map) || a.size !== b.size) return false;
+    for (const [k, v] of a) if (!b.has(k) || !deepEq(v, b.get(k))) return false;
+    return true;
+  }
+  if (a instanceof Set || b instanceof Set) {
+    if (!(a instanceof Set && b instanceof Set) || a.size !== b.size) return false;
+    for (const v of a) if (!b.has(v)) return false;
+    return true;
+  }
   if (Array.isArray(a) !== Array.isArray(b)) return false;
   const ka = Object.keys(a), kb = Object.keys(b);
   if (ka.length !== kb.length) return false;
@@ -402,11 +422,11 @@ function makeExpect(actual, negated = false) {
       const parts = Array.isArray(key) ? key : String(key).split('.');
       let cur = actual, exists = true;
       for (const p of parts) { if (cur != null && Object.prototype.hasOwnProperty.call(cur, p)) cur = cur[p]; else { exists = false; break; } }
-      check(exists && (arguments.length < 2 || deepEqual(cur, val)), 'expected property ' + key);
+      check(exists && (arguments.length < 2 || deepEq(cur, val)), 'expected property ' + key);
     },
     toMatchObject(subset) {
       const matches = (a, b) => {
-        if (b === null || typeof b !== 'object') return deepEqual(a, b);
+        if (b === null || typeof b !== 'object') return deepEq(a, b);
         if (a === null || typeof a !== 'object') return false;
         return Object.keys(b).every((k) => matches(a[k], b[k]));
       };
@@ -414,7 +434,7 @@ function makeExpect(actual, negated = false) {
     },
     toHaveBeenCalled() { check(Boolean(actual && actual.mock && actual.mock.calls.length > 0), 'expected spy to have been called'); },
     toHaveBeenCalledTimes(n) { check(Boolean(actual && actual.mock && actual.mock.calls.length === n), 'expected spy to be called ' + n + ' times'); },
-    toHaveBeenCalledWith(...expected) { check(Boolean(actual && actual.mock && actual.mock.calls.some((c) => deepEqual(c, expected))), 'expected spy to be called with ' + JSON.stringify(expected)); },
+    toHaveBeenCalledWith(...expected) { check(Boolean(actual && actual.mock && actual.mock.calls.some((c) => deepEq(c, expected))), 'expected spy to be called with ' + JSON.stringify(expected)); },
     toThrow(match) {
       let threw = false, err = null;
       try { actual(); } catch (e) { threw = true; err = e; }
@@ -494,11 +514,18 @@ const vi = {
 
 async function __runAllSuites() {
   let passed = 0, failed = 0;
+  const chainOf = (s) => {
+    const chain = [];
+    let cur = s;
+    while (cur) { chain.unshift(cur); cur = cur.parent; }
+    return chain;
+  };
   for (const s of suites) {
     if (s.tests.length === 0) continue;
+    const chain = chainOf(s);
     for (const h of s.beforeAll) await h();
     for (const t of s.tests) {
-      for (const h of s.beforeEach) await h();
+      for (const cs of chain) for (const h of cs.beforeEach) await h();
       try {
         await t.fn();
         passed++;
@@ -507,7 +534,7 @@ async function __runAllSuites() {
         failed++;
         console.error('  ✗ ' + (s.name ? s.name + ' > ' : '') + t.name + '\\n    ' + (err && err.message ? err.message : String(err)));
       } finally {
-        for (const h of s.afterEach) await h();
+        for (let ci = chain.length - 1; ci >= 0; ci--) for (const h of chain[ci].afterEach) await h();
       }
     }
     for (const h of s.afterAll) await h();

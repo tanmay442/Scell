@@ -45,4 +45,39 @@ describe('interrupted run persistence', () => {
     expect('error' in loaded).toBe(false)
     if (!('error' in loaded)) expect(loaded.session.liveRun).toBeUndefined()
   })
+
+  it('persists paired synthetic tool results when aborted mid-tool-loop', async () => {
+    const vfs = createVfs()
+    vfs.mkdir('/home/user/.cell')
+    vfs.write('/home/user/.cell/agent.json', JSON.stringify({ provider: 'anthropic', apiKey: 'k' }))
+    const abort = new AbortController()
+    const shell = {
+      exec: async () => {
+        abort.abort(new Error('stopped by user'))
+        return { stdout: 'first-done', stderr: '', exitCode: 0 }
+      },
+    }
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify(
+          anthropicTools([
+            { id: 't1', name: 'bash', input: { command: 'echo first' } },
+            { id: 't2', name: 'bash', input: { command: 'echo second' } },
+          ]),
+        ),
+        { status: 200 },
+      )) as typeof fetch
+
+    const result = await runAgent(vfs, ['run two tools'], { cwd: '/home/user', shell, signal: abort.signal })
+    expect(result.exitCode).toBe(0)
+    const ids = listSessions(vfs)
+    const loaded = loadSession(vfs, ids[0].replace(/\.json$/, ''))
+    expect('error' in loaded).toBe(false)
+    if (!('error' in loaded)) {
+      const toolTurn = loaded.session.turns.find((t) => t.role === 'tool')
+      expect(toolTurn?.toolResults?.map((r) => r.id)).toEqual(['t1', 't2'])
+      expect(toolTurn?.toolResults?.[1].content).toContain('interrupted by user before execution')
+      expect(toolTurn?.toolResults?.[1].isError).toBe(true)
+    }
+  })
 })

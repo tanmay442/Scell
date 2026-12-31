@@ -51,6 +51,45 @@ describe('native VFS agent tools (grep, glob, multi_edit, checkpoints)', () => {
       '/home/user/repo/src/index.ts',
       '/home/user/repo/src/ui/App.tsx',
     ])
+
+    const starBraces = await runTool(
+      { vfs, shell: noopShell, cwd: '/home/user/repo' },
+      { id: 'gl2', name: 'glob', input: { pattern: 'src/**/{*.ts,*.tsx}' } },
+    )
+    expect(starBraces.isError).toBeFalsy()
+    expect(starBraces.content.split('\n')).toEqual([
+      '/home/user/repo/src/index.ts',
+      '/home/user/repo/src/ui/App.tsx',
+    ])
+  })
+
+  it('edit and multi_edit preserve $-replacement tokens literally, and grep honors ^/$ multiline anchors', async () => {
+    const vfs = createVfs()
+    vfs.write('/home/user/dollar.ts', 'line1\nPLACEHOLDER\nline3\n')
+    const edited = await runTool(
+      { vfs, shell: noopShell, cwd: '/home/user' },
+      { id: 'e1', name: 'edit', input: { path: '/home/user/dollar.ts', oldText: 'PLACEHOLDER', newText: "$& $$ $'" } },
+    )
+    expect(edited.isError).toBeFalsy()
+    expect(vfs.read('/home/user/dollar.ts')).toBe("line1\n$& $$ $'\nline3\n")
+
+    const multi = await runTool(
+      { vfs, shell: noopShell, cwd: '/home/user' },
+      {
+        id: 'e2',
+        name: 'multi_edit',
+        input: { edits: [{ path: '/home/user/dollar.ts', oldText: 'line3', newText: 'tail $& $$' }] },
+      },
+    )
+    expect(multi.isError).toBeFalsy()
+    expect(vfs.read('/home/user/dollar.ts')).toBe("line1\n$& $$ $'\ntail $& $$\n")
+
+    const anchored = await runTool(
+      { vfs, shell: noopShell, cwd: '/home/user' },
+      { id: 'g3', name: 'grep', input: { pattern: '^tail', path: '/home/user/dollar.ts' } },
+    )
+    expect(anchored.isError).toBeFalsy()
+    expect(anchored.content).toContain('/home/user/dollar.ts:3:tail $& $$')
   })
 
   it('multi_edit applies multi-file edits atomically and rolls back completely if any edit fails', async () => {
@@ -142,20 +181,72 @@ describe('web_fetch, egress policy, VFS quotas, and MCP client', () => {
     expect(checkEgressUrl('http://169.254.169.254/latest/meta-data/').ok).toBe(false)
     expect(checkEgressUrl('http://localhost:3000').ok).toBe(false)
     expect(checkEgressUrl('http://[::1]/secret').ok).toBe(false)
+    expect(checkEgressUrl('http://[fe81::1]/secret').ok).toBe(false)
+    expect(checkEgressUrl('http://[ff02::1]/secret').ok).toBe(false)
+    expect(checkEgressUrl('http://[64:ff9b::127.0.0.1]/secret').ok).toBe(false)
     expect(checkEgressUrl('file:///etc/passwd').ok).toBe(false)
     expect(checkEgressUrl('https://docs.example.com/guide', { allowDomains: ['*.example.com'] }).ok).toBe(true)
     expect(checkEgressUrl('https://evil.org/x', { allowDomains: ['*.example.com'] }).ok).toBe(false)
   })
 
-  it('createQuotaVfs enforces byte and file limits with ENOSPC', () => {
+  it('createQuotaVfs normalizes paths, forwards memoryStats/compactMemory, and enforces byte/file limits', () => {
     const qvfs = createQuotaVfs(createVfs(), { maxBytes: 20, maxFiles: 2 })
     qvfs.write('/a.txt', '1234567890') // 10 bytes
+    qvfs.write('/./a.txt', '1234567890') // normalized same file -> still 10 bytes, 1 file
     qvfs.write('/b.txt', '1234567890') // 20 bytes total, 2 files
     expect(() => qvfs.write('/c.txt', 'x')).toThrow(VfsQuotaError)
     expect(() => qvfs.write('/b.txt', '12345678901')).toThrow(VfsQuotaError)
-    qvfs.delete('/a.txt')
+    qvfs.delete('/./a.txt')
     qvfs.write('/c.txt', '12345') // freed space allows write
     expect(qvfs.read('/c.txt')).toBe('12345')
+    expect(qvfs.memoryStats?.().fileCount).toBe(2)
+    expect(typeof qvfs.compactMemory?.()).toBe('number')
+  })
+
+  it('web_fetch blocks 302 redirects to metadata IP before contacting it and bounds oversized streams', async () => {
+    const vfs = createVfs()
+    const seenUrls: string[] = []
+    const origFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const u = String(input)
+      seenUrls.push(u)
+      if (u.startsWith('https://redir.example/')) {
+        return new Response('', {
+          status: 302,
+          headers: { location: 'http://169.254.169.254/latest/meta-data/' },
+        })
+      }
+      let sent = 0
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (sent++ >= 10) {
+            controller.close()
+            return
+          }
+          controller.enqueue(new Uint8Array(512 * 1024).fill(65))
+        },
+      })
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/plain' } })
+    }) as typeof fetch
+
+    try {
+      const blocked = await runTool(
+        { vfs, shell: noopShell, cwd: '/home/user' },
+        { id: 'wr1', name: 'web_fetch', input: { url: 'https://redir.example/start' } },
+      )
+      expect(blocked.isError).toBe(true)
+      expect(blocked.content).toContain('redirect blocked')
+      expect(seenUrls).toEqual(['https://redir.example/start'])
+
+      const big = await runTool(
+        { vfs, shell: noopShell, cwd: '/home/user' },
+        { id: 'wr2', name: 'web_fetch', input: { url: 'https://big.example/huge', maxChars: 500 } },
+      )
+      expect(big.isError).toBeFalsy()
+      expect(big.content).toContain('truncated')
+    } finally {
+      globalThis.fetch = origFetch
+    }
   })
 
   it('web_fetch converts HTML to readable markdown and blocks SSRF', async () => {
@@ -247,6 +338,51 @@ describe('web_fetch, egress policy, VFS quotas, and MCP client', () => {
       expect(called.content).toContain('Sunny in Tokyo')
       expect(called.content).toContain('[untrusted mcp output from demo/weather')
       expect(methods).toEqual(['initialize', 'notifications/initialized', 'tools/list', 'tools/call'])
+    } finally {
+      globalThis.fetch = origFetch
+    }
+  })
+
+  it('re-initializes MCP session transparently when server returns HTTP 404 for expired session', async () => {
+    resetMcpSessionsForTest()
+    const vfs = createVfs()
+    vfs.write(
+      '/home/user/.cell/mcp.json',
+      JSON.stringify({ servers: { demo: { url: 'https://mcp.expire.dev/rpc' } } }),
+    )
+    const origFetch = globalThis.fetch
+    let initCount = 0
+    let callAttempts = 0
+    globalThis.fetch = (async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { id?: number; method: string }
+      if (body.method === 'initialize') {
+        initCount++
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'mcp-session-id': `sess-${initCount}` },
+        })
+      }
+      if (body.method === 'notifications/initialized') return new Response(null, { status: 202 })
+      if (body.method === 'tools/call') {
+        callAttempts++
+        if (callAttempts === 1) return new Response('Session expired', { status: 404 })
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: 'recovered' }] } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response('not found', { status: 404 })
+    }) as typeof fetch
+
+    try {
+      const res = await runTool(
+        { vfs, shell: noopShell, cwd: '/home/user' },
+        { id: 'mr1', name: 'mcp_call', input: { server: 'demo', tool: 'ping', arguments: {} } },
+      )
+      expect(res.isError).toBeFalsy()
+      expect(res.content).toContain('recovered')
+      expect(initCount).toBe(2)
+      expect(callAttempts).toBe(2)
     } finally {
       globalThis.fetch = origFetch
     }

@@ -40,17 +40,65 @@ export type ProviderKind = 'anthropic' | 'openai' | 'meta' | 'compat' | 'gemini'
 /** Providers that speak the OpenAI chat-completions shape. */
 export const isOpenAIShaped = (provider: ProviderKind): boolean => provider === 'openai' || provider === 'compat'
 
+export interface FallbackTarget {
+  provider: ProviderKind
+  model: string
+  apiKey?: string
+  baseURL?: string
+  maxOutputTokens?: number
+}
+
 export interface AgentConfig {
   provider: ProviderKind
   apiKey: string
   model: string
   /** 'full' (default): ask-tools run ungated; 'ask': per-call approval */
   permission?: 'full' | 'ask'
-  /** reasoning effort for the meta/gemini transport (minimal..xhigh) */
+  /** reasoning effort across meta/anthropic/openai/gemini (minimal..xhigh) */
   thinking?: string
   maxOutputTokens?: number
-  /** compat provider only: API root, e.g. https://api.x.ai/v1 */
+  /** compat provider only (or override): API root, e.g. https://api.x.ai/v1 */
   baseURL?: string
+  /** optional context window token budget for dynamic compaction threshold */
+  contextWindow?: number
+  /** optional toolset allow/deny list (presets, groups, tool names, or -exclusions) */
+  toolsets?: string[]
+  /** optional fallback providers/models tried on transient/capacity failures */
+  fallbacks?: FallbackTarget[]
+}
+
+const FALLBACK_TRIGGER_RE =
+  /\b(408|425|429|500|502|503|504|529)\b|stalled|timed out|exceeded \d+s ceiling|network\/CORS|fetch failed|ECONNRESET|ETIMEDOUT/i
+
+const FALLBACK_SKIP_RE =
+  /stopped by user|context_length_exceeded|maximum context length|prompt is too long|too many tokens|exceeds the context window|input is too long|token limit|request too large|\b413\b/i
+
+export function isFallbackTriggerError(error: string): boolean {
+  if (FALLBACK_SKIP_RE.test(error)) return false
+  return FALLBACK_TRIGGER_RE.test(error)
+}
+
+const ANTHROPIC_THINKING_BUDGETS: Record<string, number> = {
+  minimal: 1024,
+  low: 2048,
+  medium: 4096,
+  high: 8192,
+  xhigh: 16384,
+}
+
+const GEMINI_THINKING_BUDGETS: Record<string, number> = {
+  minimal: 512,
+  low: 1024,
+  medium: 4096,
+  high: 8192,
+  xhigh: 16384,
+}
+
+function mapOpenAIReasoningEffort(thinking?: string): 'low' | 'medium' | 'high' | undefined {
+  if (!thinking || thinking === 'off') return undefined
+  if (thinking === 'minimal' || thinking === 'low') return 'low'
+  if (thinking === 'high' || thinking === 'xhigh') return 'high'
+  return 'medium'
 }
 
 export interface TokenUsage {
@@ -199,30 +247,53 @@ function toMetaTools(entries: ToolInfo[]) {
 /** Transient statuses worth a retry (429/529 rate limits, 5xx, 408/425). */
 const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504, 529])
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new Error('stopped by user'))
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason ?? new Error('stopped by user'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 /** POST with jittered backoff on 429/529/5xx/timeout (P0-7). Model calls
  * happen before any tool runs, so a retried call cannot double-execute. */
 async function fetchWithRetry(url: string, init: RequestInit, attempts = 4): Promise<Response> {
+  const signal = init.signal ?? undefined
   let lastError: unknown = null
   for (let attempt = 1; attempt <= attempts; attempt++) {
+    if (signal?.aborted) throw signal.reason ?? new Error('stopped by user')
     try {
       const response = await fetch(url, init)
       if (response.ok || !RETRYABLE_STATUS.has(response.status) || attempt === attempts) return response
+      response.body?.cancel().catch(() => {})
       const retryAfter = response.headers.get('retry-after')
       const headerMs = retryAfter && /^\d+$/.test(retryAfter.trim()) ? Math.min(10_000, Number(retryAfter.trim()) * 1000) : 0
       const backoffMs = Math.max(headerMs, Math.min(6000, 400 * 2 ** (attempt - 1)) + Math.random() * 250)
-      await sleep(backoffMs)
+      await sleepAbortable(backoffMs, signal)
     } catch (err) {
+      if (signal?.aborted) throw err
       lastError = err
       if (attempt === attempts) throw err
-      await sleep(Math.min(5000, 300 * 2 ** (attempt - 1)) + Math.random() * 250)
+      await sleepAbortable(Math.min(5000, 300 * 2 ** (attempt - 1)) + Math.random() * 250, signal)
     }
   }
   throw lastError instanceof Error ? lastError : new Error(String(lastError))
 }
 
 const META_URL = 'https://api.meta.ai/v1/responses'
+
+function metaEndpoint(config: AgentConfig): string {
+  return config.baseURL ? `${config.baseURL.replace(/\/+$/, '')}/responses` : META_URL
+}
 
 /**
  * Activity-aware stream guard:
@@ -469,16 +540,16 @@ export async function callModel(
 ): Promise<ModelTurn | { error: string }> {
   try {
     if (signal?.aborted) return { error: 'stopped by user' }
-    if (config.provider === 'meta') return callMeta(config, state, entries, systemPrompt, onProgress, history, signal)
-    if (config.provider === 'anthropic') return callAnthropic(config, state, entries, systemPrompt, onProgress, signal)
-    if (config.provider === 'gemini') return callGemini(config, state, entries, systemPrompt, onProgress, signal)
+    if (config.provider === 'meta') return await callMeta(config, state, entries, systemPrompt, onProgress, history, signal)
+    if (config.provider === 'anthropic') return await callAnthropic(config, state, entries, systemPrompt, onProgress, signal)
+    if (config.provider === 'gemini') return await callGemini(config, state, entries, systemPrompt, onProgress, signal)
     const url = config.provider === 'compat'
       ? `${(config.baseURL ?? '').replace(/\/+$/, '')}/chat/completions`
       : 'https://api.openai.com/v1/chat/completions'
-    return callOpenAI(config, state, entries, systemPrompt, url, onProgress, signal)
+    return await callOpenAI(config, state, entries, systemPrompt, url, onProgress, signal)
   } catch (err) {
     const hint = err instanceof TypeError ? ' (network/CORS — the browser could not reach the API)' : ''
-    return { error: `${err instanceof Error ? err.message : String(err)}${hint}` }
+    return { error: redactSecrets(`${err instanceof Error ? err.message : String(err)}${hint}`) }
   }
 }
 
@@ -558,11 +629,11 @@ async function readAnthropicStream(
       const { value, done } = await reader.read()
       onActivity?.()
       if (value) buf += dec.decode(value, { stream: !done })
-      let sep = buf.indexOf('\n\n')
-      while (sep !== -1) {
-        consumeEvent(buf.slice(0, sep))
-        buf = buf.slice(sep + 2)
-        sep = buf.indexOf('\n\n')
+      let sep = /\r?\n\r?\n/.exec(buf)
+      while (sep !== null) {
+        consumeEvent(buf.slice(0, sep.index))
+        buf = buf.slice(sep.index + sep[0].length)
+        sep = /\r?\n\r?\n/.exec(buf)
       }
       if (done) {
         if (buf.trim()) consumeEvent(buf)
@@ -634,8 +705,16 @@ async function callAnthropic(
   const wantStream = onProgress !== undefined
   const messages = withConversationCacheBreakpoint(coalesceAnthropicUsers(state.anthropicMessages))
   const guard = createStreamGuard(120_000, 600_000, signal)
+  const endpoint = `${(config.baseURL || 'https://api.anthropic.com/v1').replace(/\/+$/, '')}/messages`
+  const wantThinking =
+    config.thinking !== undefined &&
+    config.thinking !== 'off' &&
+    /claude-(?:3-7|3\.7|sonnet-4|opus-4|haiku-4|4)/i.test(config.model)
+  const thinkingBudget = wantThinking ? (ANTHROPIC_THINKING_BUDGETS[config.thinking!] ?? 4096) : undefined
+  const baseMaxTokens = config.maxOutputTokens ?? 8192
+  const maxTokens = thinkingBudget !== undefined ? Math.max(baseMaxTokens, thinkingBudget + 4096) : baseMaxTokens
   try {
-    const response = await fetchWithRetry('https://api.anthropic.com/v1/messages', {
+    const response = await fetchWithRetry(endpoint, {
       method: 'POST',
       signal: guard.signal,
       headers: {
@@ -648,7 +727,8 @@ async function callAnthropic(
       },
       body: JSON.stringify({
         model: config.model,
-        max_tokens: config.maxOutputTokens ?? 8192,
+        max_tokens: maxTokens,
+        ...(thinkingBudget !== undefined ? { thinking: { type: 'enabled', budget_tokens: thinkingBudget } } : {}),
         system: [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }],
         messages,
         tools: toAnthropicTools(entries),
@@ -807,19 +887,32 @@ async function callOpenAI(
   }
   const wantStream = onProgress !== undefined
   const guard = createStreamGuard(120_000, 600_000, signal)
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    ...(wantStream ? { accept: 'text/event-stream' } : {}),
+  }
+  if (config.apiKey.trim() !== '') {
+    headers.authorization = `Bearer ${config.apiKey}`
+  }
+  const isOpenAIReasoning = config.provider === 'openai' && /^(?:o1|o3|o4|gpt-5)/i.test(config.model)
+  const reasoningEffort = isOpenAIReasoning ? mapOpenAIReasoningEffort(config.thinking) : undefined
+  const tokenLimitField =
+    config.maxOutputTokens !== undefined
+      ? isOpenAIReasoning
+        ? { max_completion_tokens: config.maxOutputTokens }
+        : { max_tokens: config.maxOutputTokens }
+      : {}
   try {
     const response = await fetchWithRetry(url, {
       method: 'POST',
       signal: guard.signal,
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${config.apiKey}`,
-        ...(wantStream ? { accept: 'text/event-stream' } : {}),
-      },
+      headers,
       body: JSON.stringify({
         model: config.model,
         messages: [{ role: 'system', content: systemPrompt }, ...state.openaiMessages],
         tools: toOpenAITools(entries),
+        ...tokenLimitField,
+        ...(reasoningEffort !== undefined ? { reasoning_effort: reasoningEffort } : {}),
         ...(wantStream ? { stream: true, ...(config.provider === 'openai' ? { stream_options: { include_usage: true } } : {}) } : {}),
       }),
     })
@@ -873,6 +966,11 @@ async function callGemini(
     ? `${base}/models/${encodeURIComponent(config.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(config.apiKey)}`
     : `${base}/models/${encodeURIComponent(config.model)}:generateContent?key=${encodeURIComponent(config.apiKey)}`
   const tools = toGeminiTools(entries)
+  const wantGeminiThinking =
+    config.thinking !== undefined &&
+    config.thinking !== 'off' &&
+    /gemini-(?:2\.5|3)/i.test(config.model)
+  const geminiThinkingBudget = wantGeminiThinking ? (GEMINI_THINKING_BUDGETS[config.thinking!] ?? 4096) : undefined
   const guard = createStreamGuard(120_000, 600_000, signal)
   try {
     const response = await fetchWithRetry(endpoint, {
@@ -888,6 +986,7 @@ async function callGemini(
         ...(tools ? { tools } : {}),
         generationConfig: {
           maxOutputTokens: config.maxOutputTokens ?? 8192,
+          ...(geminiThinkingBudget !== undefined ? { thinkingConfig: { thinkingBudget: geminiThinkingBudget } } : {}),
         },
       }),
     })
@@ -899,7 +998,7 @@ async function callGemini(
     type GeminiChunk = {
       candidates?: Array<{
         finishReason?: string
-        content?: { parts?: Array<{ text?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }> }
+        content?: { parts?: Array<{ text?: string; thought?: boolean; functionCall?: { name?: string; args?: Record<string, unknown> } }> }
       }>
       usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; cachedContentTokenCount?: number }
     }
@@ -922,6 +1021,7 @@ async function callGemini(
       if (!cand) return
       if (cand.finishReason === 'MAX_TOKENS') truncated = true
       for (const part of cand.content?.parts ?? []) {
+        if (part.thought === true) continue
         if (typeof part.text === 'string' && part.text.length > 0) {
           textParts.push(part.text)
           if (emitDelta && onProgress) onProgress(part.text)
@@ -1016,14 +1116,14 @@ async function callMeta(
         max_output_tokens: maxOutput,
         ...reasoning,
       }
-  const response = await fetchWithRetry(META_URL, {
+  const response = await fetchWithRetry(metaEndpoint(config), {
     method: 'POST',
     signal: mergedSignal(180_000, signal),
     headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}` },
     body: JSON.stringify(requestBody),
   })
   if (!response.ok) {
-    const reanchored = await tryMetaReanchor(response, config, state, tools, systemPrompt, maxOutput, history)
+    const reanchored = await tryMetaReanchor(response, config, state, tools, systemPrompt, maxOutput, history, reasoning, signal)
     if (reanchored !== null) return reanchored
     return { error: `meta ${response.status}: ${redactSecrets((await response.text()).slice(0, 300))}` }
   }
@@ -1067,7 +1167,7 @@ async function callMetaStream(
         }
   const guard = createStreamGuard(120_000, 600_000, signal)
   try {
-    const response = await fetchWithRetry(META_URL, {
+    const response = await fetchWithRetry(metaEndpoint(config), {
       method: 'POST',
       signal: guard.signal,
       headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}`, accept: 'text/event-stream' },
@@ -1075,7 +1175,7 @@ async function callMetaStream(
     })
     guard.touch()
     if (!response.ok) {
-      const reanchored = await tryMetaReanchorStream(response, config, state, tools, systemPrompt, maxOutput, history, onProgress)
+      const reanchored = await tryMetaReanchorStream(response, config, state, tools, systemPrompt, maxOutput, history, onProgress, reasoning, signal)
       if (reanchored !== null) return reanchored
       return { error: `meta ${response.status}: ${redactSecrets((await response.text()).slice(0, 300))}` }
     }
@@ -1126,6 +1226,8 @@ async function tryMetaReanchor(
   systemPrompt: string,
   maxOutput: number,
   history: MetaHistoryTurn[] | undefined,
+  reasoning: Record<string, unknown>,
+  signal?: AbortSignal,
 ): Promise<ModelTurn | null> {
   const bodyText = await response.clone().text().catch(() => '')
   if (!isMetaChainExpiry(response.status, bodyText) || state.metaResponseId === null) return null
@@ -1136,9 +1238,9 @@ async function tryMetaReanchor(
   }
   state.metaPendingUser = null
   state.metaPendingOutputs = null
-  const retry = await fetchWithRetry(META_URL, {
+  const retry = await fetchWithRetry(metaEndpoint(config), {
     method: 'POST',
-    signal: AbortSignal.timeout(180_000),
+    signal: mergedSignal(180_000, signal),
     headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}` },
     body: JSON.stringify({
       model: config.model,
@@ -1146,6 +1248,7 @@ async function tryMetaReanchor(
       tools,
       tool_choice: 'auto',
       max_output_tokens: maxOutput,
+      ...reasoning,
     }),
   })
   if (!retry.ok) return null
@@ -1164,6 +1267,8 @@ async function tryMetaReanchorStream(
   maxOutput: number,
   history: MetaHistoryTurn[] | undefined,
   onProgress: (line: string) => void,
+  reasoning: Record<string, unknown>,
+  signal?: AbortSignal,
 ): Promise<ModelTurn | { error: string } | null> {
   const bodyText = await response.clone().text().catch(() => '')
   if (!isMetaChainExpiry(response.status, bodyText) || state.metaResponseId === null) return null
@@ -1174,25 +1279,32 @@ async function tryMetaReanchorStream(
   }
   state.metaPendingUser = null
   state.metaPendingOutputs = null
-  const retry = await fetchWithRetry(META_URL, {
-    method: 'POST',
-    signal: AbortSignal.timeout(180_000),
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}`, accept: 'text/event-stream' },
-    body: JSON.stringify({
-      model: config.model,
-      stream: true,
-      input: metaInput(state, systemPrompt),
-      tools,
-      tool_choice: 'auto',
-      max_output_tokens: maxOutput,
-    }),
-  })
-  if (!retry.ok) return null
-  const { final } = await readMetaStream(retry, onProgress)
-  if (final === null) return { error: 'meta: stream ended without response.completed' }
-  const parsed = parseMetaResponse(final as Parameters<typeof parseMetaResponse>[0])
-  if (parsed.responseId) state.metaResponseId = parsed.responseId
-  return parsed
+  const guard = createStreamGuard(120_000, 600_000, signal)
+  try {
+    const retry = await fetchWithRetry(metaEndpoint(config), {
+      method: 'POST',
+      signal: guard.signal,
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}`, accept: 'text/event-stream' },
+      body: JSON.stringify({
+        model: config.model,
+        stream: true,
+        input: metaInput(state, systemPrompt),
+        tools,
+        tool_choice: 'auto',
+        max_output_tokens: maxOutput,
+        ...reasoning,
+      }),
+    })
+    guard.touch()
+    if (!retry.ok) return null
+    const { final } = await readMetaStream(retry, onProgress, META_STREAM_MAX, guard.touch)
+    if (final === null) return { error: 'meta: stream ended without response.completed' }
+    const parsed = parseMetaResponse(final as Parameters<typeof parseMetaResponse>[0])
+    if (parsed.responseId) state.metaResponseId = parsed.responseId
+    return parsed
+  } finally {
+    guard.dispose()
+  }
 }
 
 /** Stash function_call_output items for the next Meta request (chained via previous_response_id). */
@@ -1250,31 +1362,35 @@ const MAX_LIVE_MESSAGES = 100
  * start with a continuation (tool_result/tool message) whose opener was
  * dropped, and must not break user/assistant alternation. The prompt
  * (index 0) is always kept. */
-function capLog<T>(messages: T[], roleOf: (message: T) => string, isContinuation: (message: T) => boolean): void {
+function capLog<T>(messages: T[], roleOf: (message: T) => string, isContinuation: (message: T) => boolean): boolean {
+  let dropped = false
   while (messages.length > MAX_LIVE_MESSAGES) {
     let cut = 1 + (messages.length - MAX_LIVE_MESSAGES)
     while (cut < messages.length && (isContinuation(messages[cut]) || roleOf(messages[cut]) === roleOf(messages[0]))) cut++
     if (cut >= messages.length) cut = messages.length - 1
     messages.splice(1, Math.max(1, cut - 1))
+    dropped = true
   }
+  return dropped
 }
 
 /** Drop oldest whole exchanges, newest kept, never orphaning a tool_use
  * from its tool_result (P1-4). Keeps the first message (the prompt). */
-export function capLiveState(state: ProviderState): void {
+export function capLiveState(state: ProviderState): boolean {
   // anthropic: skip tool_result replies (their assistant was dropped) and any
   // user turn (parity with the kept prompt) — the tail starts at an
   // assistant whose pairs follow it intact. openai: skip orphan tool msgs.
-  capLog(state.anthropicMessages, (message) => message.role, (message) => message.role === 'user')
-  capLog(
+  const a = capLog(state.anthropicMessages, (message) => message.role, (message) => message.role === 'user')
+  const o = capLog(
     state.openaiMessages,
     (message) => message.role,
     (message) => message.role === 'tool',
   )
-  capLog(
+  const g = capLog(
     state.geminiContents,
     (message) => message.role,
     (message) => message.role === 'user' && message.parts.some((p) => 'functionResponse' in p),
   )
+  return a || o || g
 }
 

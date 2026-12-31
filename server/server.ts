@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync } from 'node:fs'
+import { mkdirSync, writeFileSync, readFileSync, renameSync, rmSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { runAgent } from '../src/shell/commands/agent'
@@ -69,7 +69,9 @@ const LOCK_WAIT_MS = 60_000
 const lockToken = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 let lockOurs = false
 function writeLock(): void {
-  writeFileSync(lockPath, JSON.stringify({ token: lockToken, heartbeat: Date.now() }))
+  const tmp = `${lockPath}.${lockToken}.tmp`
+  writeFileSync(tmp, JSON.stringify({ token: lockToken, heartbeat: Date.now() }))
+  renameSync(tmp, lockPath)
 }
 function lockHeartbeat(): number {
   try {
@@ -220,7 +222,7 @@ async function handleRun(req: IncomingMessage, res: ServerResponse, ctx: Gateway
     log('POST', '/run', 400)
     return
   }
-  let body: { prompt?: unknown; resumeId?: unknown; maxSteps?: unknown; cwd?: unknown }
+  let body: { prompt?: unknown; resumeId?: unknown; maxSteps?: unknown; cwd?: unknown; toolsets?: unknown; contextWindow?: unknown }
   try {
     body = JSON.parse(raw === '' ? 'null' : raw) as typeof body
   } catch {
@@ -253,6 +255,24 @@ async function handleRun(req: IncomingMessage, res: ServerResponse, ctx: Gateway
     log('POST', '/run', 400)
     return
   }
+  if (
+    body.toolsets !== undefined &&
+    (!Array.isArray(body.toolsets) || body.toolsets.some((t) => typeof t !== 'string' || t.trim() === ''))
+  ) {
+    reportHttp(400)
+    sendJson(res, 400, { error: 'toolsets must be an array of non-empty strings' })
+    log('POST', '/run', 400)
+    return
+  }
+  if (
+    body.contextWindow !== undefined &&
+    (typeof body.contextWindow !== 'number' || !Number.isFinite(body.contextWindow) || !(body.contextWindow > 0))
+  ) {
+    reportHttp(400)
+    sendJson(res, 400, { error: 'contextWindow must be a positive finite number' })
+    log('POST', '/run', 400)
+    return
+  }
 
   // each run gets its own capabilities: the resume target's thread dir,
   // or a fresh thread dir for a new session (see server/bindings.ts).
@@ -263,6 +283,8 @@ async function handleRun(req: IncomingMessage, res: ServerResponse, ctx: Gateway
   const resumeId: string | undefined = body.resumeId
   const maxSteps: number | undefined = body.maxSteps
   const requestedCwd: string | undefined = body.cwd
+  const toolsets: string[] | undefined = body.toolsets as string[] | undefined
+  const contextWindow: number | undefined = body.contextWindow
   let runCtx: RunContext
   let cwd: string
   let threadId: string
@@ -331,9 +353,11 @@ async function handleRun(req: IncomingMessage, res: ServerResponse, ctx: Gateway
           jobShell: runCtx.jobShell,
           signal: controller.signal,
           maxSteps: maxSteps ?? Number.POSITIVE_INFINITY,
+          ...(toolsets !== undefined && toolsets.length > 0 ? { toolsets } : {}),
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
           onProgress: (line) => send({ type: 'progress', line }),
           onSession: (id) => {
-            runSessionId = id
+            if (runSessionId === '') runSessionId = id
             noteThreadId(runCtx.vfs, id, threadId)
           },
         },
@@ -416,7 +440,14 @@ async function handleJobsCreate(req: IncomingMessage, res: ServerResponse): Prom
 }
 
 function handleJobsDelete(pathname: string, res: ServerResponse): void {
-  const id = decodeURIComponent(pathname.slice('/jobs/'.length))
+  let id: string
+  try {
+    id = decodeURIComponent(pathname.slice('/jobs/'.length))
+  } catch {
+    sendJson(res, 400, { error: 'bad job id' })
+    log('DELETE', pathname, 400)
+    return
+  }
   try {
     if (!cancelJob(createDiskVfs(root), id)) {
       sendJson(res, 404, { error: 'job not found' })

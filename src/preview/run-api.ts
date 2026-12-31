@@ -32,6 +32,14 @@ export interface ApiResponse {
 const driverPath = (projectDir: string) => `${projectDir}/.cell-build/__driver.js`
 const MARKER = '__CELL_API_RESULT__'
 
+function safeDecode(s: string): string {
+  try {
+    return decodeURIComponent(s)
+  } catch {
+    return s
+  }
+}
+
 /** Match an incoming API path against exact, dynamic `[id]`, or catch-all `[...slug]` files. */
 export function matchApiRoute(
   vfs: Vfs,
@@ -81,7 +89,7 @@ export function matchApiRoute(
           matched = false
           break
         }
-        params[paramName] = decodeURIComponent(reqSegments.slice(ri).join('/'))
+        params[paramName] = safeDecode(reqSegments.slice(ri).join('/'))
         ri = reqSegments.length
         score += 1
         break
@@ -92,7 +100,7 @@ export function matchApiRoute(
       }
       if (seg.startsWith('[') && seg.endsWith(']')) {
         const paramName = seg.slice(1, -1)
-        params[paramName] = decodeURIComponent(reqSegments[ri++])
+        params[paramName] = safeDecode(reqSegments[ri++])
         score += 10
       } else if (seg === reqSegments[ri]) {
         ri++
@@ -119,7 +127,7 @@ function driverSource(entry: string, request: ApiRequest, params: Record<string,
       const eq = pair.indexOf('=')
       const rawKey = eq >= 0 ? pair.slice(0, eq) : pair
       const rawVal = eq >= 0 ? pair.slice(eq + 1) : ''
-      if (rawKey) query[decodeURIComponent(rawKey)] = decodeURIComponent(rawVal)
+      if (rawKey) query[safeDecode(rawKey)] = safeDecode(rawVal)
     }
   }
   const normalizedHeaders: Record<string, string> = { 'content-type': 'application/json' }
@@ -133,7 +141,7 @@ function driverSource(entry: string, request: ApiRequest, params: Record<string,
   if (cookieHeader) {
     for (const part of cookieHeader.split(';')) {
       const idx = part.indexOf('=')
-      if (idx > 0) cookies[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim())
+      if (idx > 0) cookies[part.slice(0, idx).trim()] = safeDecode(part.slice(idx + 1).trim())
     }
   }
 
@@ -163,6 +171,7 @@ const req = {
 let status = 200
 const resHeaders = { 'content-type': 'application/json' }
 let done = ''
+const binChunks = []
 let isBase64Encoded = false
 const res = {
   status(code) { status = code; return res },
@@ -182,26 +191,29 @@ const res = {
     return res
   },
   write(chunk) {
-    if (chunk instanceof Uint8Array) { done += Buffer.from(chunk).toString('base64'); isBase64Encoded = true }
+    if (chunk instanceof Uint8Array) { binChunks.push(Buffer.from(chunk)); isBase64Encoded = true }
     else if (chunk !== undefined && chunk !== null) { done += String(chunk) }
     return true
   },
-  json(payload) { res.setHeader('content-type', 'application/json'); done = JSON.stringify(payload); return res },
+  json(payload) { res.setHeader('content-type', 'application/json'); binChunks.length = 0; isBase64Encoded = false; done = JSON.stringify(payload); return res },
   send(payload) {
     if (payload instanceof Uint8Array) {
       if (resHeaders['content-type'] === 'application/json') res.setHeader('content-type', 'application/octet-stream')
-      done = Buffer.from(payload).toString('base64')
+      binChunks.length = 0
+      binChunks.push(Buffer.from(payload))
       isBase64Encoded = true
     } else if (payload !== null && typeof payload === 'object') {
       res.json(payload)
     } else {
       if (resHeaders['content-type'] === 'application/json') res.setHeader('content-type', 'text/plain; charset=utf-8')
+      binChunks.length = 0
+      isBase64Encoded = false
       done = String(payload ?? '')
     }
     return res
   },
   end(payload) {
-    if (payload instanceof Uint8Array) { done = Buffer.from(payload).toString('base64'); isBase64Encoded = true }
+    if (payload instanceof Uint8Array) { binChunks.push(Buffer.from(payload)); isBase64Encoded = true }
     else if (payload !== undefined && payload !== null) { done += String(payload) }
     return res
   },
@@ -211,11 +223,14 @@ Promise.resolve()
   .catch((err) => {
     status = 500
     res.setHeader('content-type', 'application/json')
+    binChunks.length = 0
+    isBase64Encoded = false
     done = JSON.stringify({ error: err && err.message ? err.message : String(err) })
   })
   .then(() => {
     const contentType = resHeaders['content-type'] || 'application/json'
-    console.log(${JSON.stringify(MARKER)} + JSON.stringify({ status, contentType, body: done, headers: resHeaders, ...(isBase64Encoded ? { isBase64Encoded: true } : {}) }))
+    const body = isBase64Encoded ? Buffer.concat(binChunks).toString('base64') : done
+    console.log(${JSON.stringify(MARKER)} + JSON.stringify({ status, contentType, body, headers: resHeaders, ...(isBase64Encoded ? { isBase64Encoded: true } : {}) }))
   })
 `
 }

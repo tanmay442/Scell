@@ -1,5 +1,6 @@
 import { gunzipSync, gzipSync } from 'fflate'
 import type { Vfs, VfsFileMap } from './types'
+import { vfsPath } from './types'
 import { encodeVfsSlab, decodeVfsSlab } from './persistence'
 import { s3Fetch, s3DeleteObjects, type S3Config } from '../shell/commands/sigv4'
 
@@ -63,6 +64,8 @@ export interface DeltaManifestEntry {
 export interface DeltaManifest {
   version: 1
   createdAt: string
+  /** Optional target fingerprint (`endpoint|bucket|prefix`) preventing cross-bucket delta reuse */
+  target?: string
   /** Deterministic SHA-256 over sorted path->sha256 entries */
   treeHash: string
   files: Record<string, DeltaManifestEntry>
@@ -114,8 +117,8 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
   return out
 }
 
-/** Per-VFS file hash cache keyed by path -> { mtime, size, sha256 } so unchanged files aren't re-hashed. */
-const fileHashCacheByVfs = new WeakMap<Vfs, Map<string, { mtime: number; size: number; sha256: string }>>()
+/** Per-VFS file hash cache keyed by path -> { mtime, size, bytes, sha256 } so unchanged files aren't re-hashed. */
+const fileHashCacheByVfs = new WeakMap<Vfs, Map<string, { mtime: number; size: number; bytes: Uint8Array; sha256: string }>>()
 
 async function hashVfsFile(
   vfs: Vfs,
@@ -130,11 +133,11 @@ async function hashVfsFile(
   const st = vfs.stat(path)
   if (st !== null) {
     const hit = cache.get(path)
-    if (hit !== undefined && hit.mtime === st.mtime && hit.size === st.size) {
+    if (hit !== undefined && hit.mtime === st.mtime && hit.size === st.size && hit.bytes === bytes) {
       return hit.sha256
     }
     const sha256 = await sha256Hex(bytes)
-    cache.set(path, { mtime: st.mtime, size: st.size, sha256 })
+    cache.set(path, { mtime: st.mtime, size: st.size, bytes, sha256 })
     return sha256
   }
   return sha256Hex(bytes)
@@ -176,8 +179,28 @@ export function clearS3PackCache(): void {
   packCacheBytes = 0
 }
 
+function configTarget(config: S3Config): string {
+  return `${config.endpoint.replace(/\/+$/, '')}|${config.bucket}|${config.prefix ?? 'cell/'}`
+}
+
+function unescapeXml(s: string): string {
+  return s
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+}
+
 /** ETag-cached S3 list response so repeated `cell list` calls pay 0 egress on HTTP 304. */
 const listEtagCache = new Map<string, { etag: string; keys: string[] }>()
+
+export function invalidateListCache(config: S3Config): void {
+  const base = `${config.endpoint}|${config.bucket}|${config.prefix ?? 'cell/'}`
+  for (const key of listEtagCache.keys()) {
+    if (key.startsWith(base)) listEtagCache.delete(key)
+  }
+}
 
 export async function listS3Keys(
   config: S3Config,
@@ -186,23 +209,36 @@ export async function listS3Keys(
   const prefix = `${config.prefix ?? 'cell/'}${subPrefix}`
   const cacheKey = `${config.endpoint}|${config.bucket}|${prefix}`
   const cached = listEtagCache.get(cacheKey)
-  const res = await s3Fetch(config, 'GET', '', {
-    rawKey: true,
-    query: { 'list-type': '2', prefix, 'max-keys': '1000' },
-    extraHeaders: cached ? { 'If-None-Match': cached.etag } : undefined,
-  })
-  if (res.status === 304 && cached !== undefined) {
-    return { keys: cached.keys.slice(), notModified: true }
-  }
-  if (!res.ok) {
-    return { error: `HTTP ${res.status} listing ${prefix}` }
-  }
-  const xml = await res.text()
   const keys: string[] = []
-  for (const m of xml.matchAll(/<Key>([^<]+)<\/Key>/g)) keys.push(m[1])
+  let continuationToken: string | undefined
+  let firstEtag: string | null = null
+
+  for (;;) {
+    const query: Record<string, string> = { 'list-type': '2', prefix, 'max-keys': '1000' }
+    if (continuationToken) query['continuation-token'] = continuationToken
+    const res = await s3Fetch(config, 'GET', '', {
+      rawKey: true,
+      query,
+      extraHeaders: cached && !continuationToken ? { 'If-None-Match': cached.etag } : undefined,
+    })
+    if (res.status === 304 && !continuationToken && cached !== undefined) {
+      return { keys: cached.keys.slice(), notModified: true }
+    }
+    if (!res.ok) {
+      return { error: `HTTP ${res.status} listing ${prefix}` }
+    }
+    if (firstEtag === null) firstEtag = res.headers.get('etag')
+    const xml = await res.text()
+    for (const m of xml.matchAll(/<Key>([^<]+)<\/Key>/g)) keys.push(unescapeXml(m[1]))
+    const isTruncated = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(xml)
+    if (!isTruncated) break
+    const nextMatch = /<NextContinuationToken>([^<]+)<\/NextContinuationToken>/i.exec(xml)
+    if (!nextMatch) break
+    continuationToken = unescapeXml(nextMatch[1])
+  }
+
   keys.sort().reverse()
-  const etag = res.headers.get('etag')
-  if (etag) listEtagCache.set(cacheKey, { etag, keys })
+  if (firstEtag && !continuationToken) listEtagCache.set(cacheKey, { etag: firstEtag, keys })
   return { keys, notModified: false }
 }
 
@@ -251,7 +287,9 @@ export async function syncWorkspaceToS3(
   vfs: Vfs,
   config: S3Config,
 ): Promise<SyncResult | { error: string }> {
-  const prev = readLocalState(vfs)
+  const target = configTarget(config)
+  const rawPrev = readLocalState(vfs)
+  const prev = rawPrev !== null && (rawPrev.target === undefined || rawPrev.target === target) ? rawPrev : null
   const prevByHash = new Map<string, string>() // sha256 -> packKey
   if (prev !== null) {
     for (const entry of Object.values(prev.files)) {
@@ -296,10 +334,11 @@ export async function syncWorkspaceToS3(
     }
   }
 
+  const pendingPaths = new Set(pendingPackEntries.map((e) => e.path))
   let deletedFiles = 0
   if (prev !== null) {
     for (const oldPath of Object.keys(prev.files)) {
-      if (nextFiles[oldPath] === undefined && !pendingPackEntries.some((e) => e.path === oldPath)) {
+      if (nextFiles[oldPath] === undefined && !pendingPaths.has(oldPath)) {
         deletedFiles++
       }
     }
@@ -358,6 +397,7 @@ export async function syncWorkspaceToS3(
   const manifest: DeltaManifest = {
     version: 1,
     createdAt: new Date().toISOString(),
+    target,
     treeHash,
     files: nextFiles,
   }
@@ -373,6 +413,7 @@ export async function syncWorkspaceToS3(
   putCount++
   uploadedBytes += manifestBytes.byteLength
 
+  invalidateListCache(config)
   writeLocalState(vfs, manifest)
   const uniquePacks = new Set(Object.values(nextFiles).map((f) => f.pack))
   const savedPct =
@@ -428,31 +469,37 @@ export async function loadDeltaFromS3(
   let packsFetched = 0
   let packsFromCache = 0
 
-  await Promise.all(
-    neededPacks.map(async (pk) => {
-      const cached = getCachedPack(pk)
-      if (cached !== undefined) {
-        packData.set(pk, cached)
-        packsFromCache++
-        return
-      }
-      const pRes = await s3Fetch(config, 'GET', pk)
-      if (!pRes.ok) throw new Error(`S3 GET ${pk} failed — HTTP ${pRes.status}`)
-      const gz = new Uint8Array(await pRes.arrayBuffer())
-      downloadedBytes += gz.byteLength
-      const slab = gunzipSync(gz)
-      const blobs = decodeVfsSlab(slab)
-      if (blobs === null) throw new Error(`corrupt SCL1 pack ${pk}`)
-      putCachedPack(pk, blobs, slab.byteLength)
-      packData.set(pk, blobs)
-      packsFetched++
-    }),
-  )
+  try {
+    await Promise.all(
+      neededPacks.map(async (pk) => {
+        const cached = getCachedPack(pk)
+        if (cached !== undefined) {
+          packData.set(pk, cached)
+          packsFromCache++
+          return
+        }
+        const pRes = await s3Fetch(config, 'GET', pk)
+        if (!pRes.ok) throw new Error(`S3 GET ${pk} failed — HTTP ${pRes.status}`)
+        const gz = new Uint8Array(await pRes.arrayBuffer())
+        downloadedBytes += gz.byteLength
+        const slab = gunzipSync(gz)
+        const blobs = decodeVfsSlab(slab)
+        if (blobs === null) throw new Error(`corrupt SCL1 pack ${pk}`)
+        putCachedPack(pk, blobs, slab.byteLength)
+        packData.set(pk, blobs)
+        packsFetched++
+      }),
+    )
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) }
+  }
 
   const restoredFiles: VfsFileMap = {}
   let totalBytes = 0
-  for (const [path, entry] of Object.entries(manifest.files)) {
-    if (path === '/' || path.includes('/../')) continue
+  for (const [rawPath, entry] of Object.entries(manifest.files)) {
+    if (rawPath.split('/').includes('..')) continue
+    const path = vfsPath.normalize(rawPath)
+    if (path === '/') continue
     const blobs = packData.get(entry.pack)
     const raw = blobs?.[entry.sha256]
     if (raw === undefined) return { error: `missing blob ${entry.sha256.slice(0, 12)} in pack ${entry.pack}` }
@@ -468,7 +515,7 @@ export async function loadDeltaFromS3(
   }
 
   vfs.restore(restoredFiles)
-  writeLocalState(vfs, manifest)
+  writeLocalState(vfs, { ...manifest, target: manifest.target ?? configTarget(config) })
   return {
     manifestKey: relKey,
     files: Object.keys(restoredFiles).length,
@@ -519,6 +566,7 @@ export async function compactS3Workspace(
   const manifest: DeltaManifest = {
     version: 1,
     createdAt: new Date().toISOString(),
+    target: configTarget(config),
     treeHash,
     files: entries,
   }
@@ -530,6 +578,7 @@ export async function compactS3Workspace(
   })
   if (!putMan.ok) return { error: `S3 PUT ${manifestKey} failed — HTTP ${putMan.status}` }
 
+  invalidateListCache(config)
   writeLocalState(vfs, manifest)
 
   // Garbage-collect obsolete packs & old manifests via batch DELETE
@@ -547,6 +596,7 @@ export async function compactS3Workspace(
     for (const k of manList.keys) if (k !== liveManFull) stale.push(k)
   }
   const gc = await s3DeleteObjects(config, stale)
+  invalidateListCache(config)
   if (gc.error) return { error: `compacted, but GC failed: ${gc.error}` }
 
   return {

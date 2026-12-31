@@ -23,6 +23,7 @@ function isSafeCommandName(name: string): boolean {
 const BUILTIN_COMMANDS: Record<string, string> = {
   commit: 'Review `git status` and `git diff`, stage the files that belong together, and commit with a clear imperative message. Verify with `git log --oneline -3`.',
   preview: 'Run `cell preview` for this project and verify it bundles and renders. Report bundler errors and fix missing installs.',
+  learn: 'Review what you just solved or discovered in this session. Save any durable user preference via `memory_save` / `profile_update`, and capture any non-trivial repeatable workflow or recipe as a reusable procedural skill via `skill_manage` (action: "create" or "patch"). Report succinctly what you persisted.',
 }
 
 function readDirSafe(vfs: Vfs, dir: string): string[] {

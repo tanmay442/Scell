@@ -896,6 +896,22 @@ function ModelPickerDialog({
   )
 }
 
+const TOOLSET_PRESET_OPTIONS = ['all', 'coding', 'research', 'reviewer', 'planner', 'readonly', 'minimal'] as const
+
+function formatUsageLine(usage: { inputTokens: number; outputTokens: number; cacheReadTokens: number; toolCalls: number; compactions: number; elapsedMs: number; fallbacksUsed?: number }): string {
+  const parts: string[] = []
+  const totalTok = usage.inputTokens + usage.outputTokens
+  if (totalTok > 0) {
+    const cacheNote = usage.cacheReadTokens > 0 ? ` (${usage.cacheReadTokens.toLocaleString()} cached)` : ''
+    parts.push(`${totalTok.toLocaleString()} tok${cacheNote}`)
+  }
+  if (usage.toolCalls > 0) parts.push(`${usage.toolCalls} call${usage.toolCalls === 1 ? '' : 's'}`)
+  if (usage.compactions > 0) parts.push(`${usage.compactions} compact`)
+  if (usage.fallbacksUsed && usage.fallbacksUsed > 0) parts.push(`${usage.fallbacksUsed} fallback`)
+  if (usage.elapsedMs > 0) parts.push(`${Math.max(1, Math.round(usage.elapsedMs / 1000))}s`)
+  return parts.join(' · ')
+}
+
 function AgentComposer({ onOpenSettings }: { onOpenSettings: () => void }) {
   const state = useSyncExternalStore(agentStore.subscribe, agentStore.get)
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
@@ -1016,12 +1032,32 @@ function AgentComposer({ onOpenSettings }: { onOpenSettings: () => void }) {
               }))}
             />
             <DropdownMenu
+              button={{ label: `Tools ${form.toolsets.trim() || 'all'}`, variant: 'ghost', size: 'sm' }}
+              items={TOOLSET_PRESET_OPTIONS.map((preset) => ({
+                label: preset[0].toUpperCase() + preset.slice(1),
+                onClick: () => {
+                  agentActions.setConfig({ toolsets: preset })
+                  agentActions.saveConfig()
+                },
+              }))}
+            />
+            <DropdownMenu
               button={{ label: form.permission === 'full' ? 'Full access' : 'Ask first', variant: 'ghost', size: 'sm' }}
               items={[
                 { label: 'Full access', onClick: () => { agentActions.setConfig({ permission: 'full' }); agentActions.saveConfig() } },
                 { label: 'Ask first', onClick: () => { agentActions.setConfig({ permission: 'ask' }); agentActions.saveConfig() } },
               ]}
             />
+            {state.activePlan !== null ? (
+              <Text type="supporting" color="secondary">
+                Plan {state.activePlan.done}/{state.activePlan.total}
+              </Text>
+            ) : null}
+            {state.lastUsage !== null && formatUsageLine(state.lastUsage) !== '' ? (
+              <Text type="supporting" color="secondary">
+                {formatUsageLine(state.lastUsage)}
+              </Text>
+            ) : null}
           </HStack>
         }
       />
@@ -1429,6 +1465,29 @@ export function AgentHome({ onOpenWorkspace }: { onOpenWorkspace: () => void }) 
                     value={settingsDraft.thinking}
                     onChange={(value) => setSettingsDraft({ ...settingsDraft, thinking: value })}
                     options={EFFORTS.map((effort) => ({ value: effort, label: effort === 'off' ? 'Off' : effort[0].toUpperCase() + effort.slice(1) }))}
+                  />
+                  <Selector
+                    label="Toolset preset"
+                    value={TOOLSET_PRESET_OPTIONS.includes(settingsDraft.toolsets as typeof TOOLSET_PRESET_OPTIONS[number]) ? settingsDraft.toolsets : ''}
+                    onChange={(value) => {
+                      if (value) setSettingsDraft({ ...settingsDraft, toolsets: value })
+                    }}
+                    options={[
+                      { value: '', label: 'Custom (edit below)…' },
+                      ...TOOLSET_PRESET_OPTIONS.map((preset) => ({ value: preset, label: preset[0].toUpperCase() + preset.slice(1) })),
+                    ]}
+                  />
+                  <TextInput
+                    label="Toolsets (comma-separated, supports -exclusions)"
+                    value={settingsDraft.toolsets}
+                    onChange={(value) => setSettingsDraft({ ...settingsDraft, toolsets: value })}
+                    placeholder="all (or e.g. coding, -shell)"
+                  />
+                  <TextInput
+                    label="Context window tokens (optional)"
+                    value={settingsDraft.contextWindow}
+                    onChange={(value) => setSettingsDraft({ ...settingsDraft, contextWindow: value })}
+                    placeholder="Auto (e.g. 128000)"
                   />
                   <Selector
                     label="Permission"

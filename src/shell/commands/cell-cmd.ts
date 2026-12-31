@@ -3,6 +3,11 @@ import type { Vfs, VfsFileMap } from '../../vfs/types'
 import { looksLikeText } from './git'
 import { s3Fetch, type S3Config } from './sigv4'
 import { runAgent } from './agent'
+import { listSessions, loadSession } from './agent-sessions'
+import { loadSkills } from './agent-skills'
+import { listMemoryFacts } from './agent-memory'
+import { TOOLSET_PRESETS, TOOLSET_MEMBERS } from './agent-toolsets'
+import { redactSecrets } from './agent-redact'
 import { vfsPath } from '../../vfs/types'
 import { isProtectedPath } from '../../vfs/protected-paths'
 import { tarFiles, untar } from './untar'
@@ -129,6 +134,44 @@ export async function cellCommand(vfs: Vfs, args: string[], opts: { cwd: string;
   const sub = args[0] ?? 'help'
 
   if (sub === 'agent') {
+    const agentSub = args.length === 2 ? args[1] : undefined
+    if (agentSub === 'sessions') {
+      const files = listSessions(vfs).slice(0, 30)
+      if (files.length === 0) return { stdout: '(no saved sessions)\n', stderr: '', exitCode: 0 }
+      const lines = files.map((file) => {
+        const id = file.replace(/\.json$/, '')
+        const loaded = loadSession(vfs, id)
+        if ('error' in loaded) return `- ${id} (unreadable)`
+        const s = loaded.session
+        const title = redactSecrets((s.title ?? s.prompt.slice(0, 50)).replace(/\s+/g, ' ').trim())
+        const usage = s.usage ? ` · ${s.usage.inputTokens + s.usage.outputTokens} tok · ${s.usage.toolCalls} calls` : ''
+        return `- ${id} [${s.provider}/${s.model}, ${s.steps} steps${usage}] ${title}`
+      })
+      return { stdout: `${lines.join('\n')}\n`, stderr: '', exitCode: 0 }
+    }
+    if (agentSub === 'skills') {
+      const { skills, warnings } = loadSkills(vfs, opts.cwd)
+      const lines = skills.map((sk) => `- ${sk.name} (${sk.source}): ${sk.description}`)
+      for (const w of warnings) lines.push(`warning: ${w}`)
+      return { stdout: `${lines.length > 0 ? lines.join('\n') : '(no skills loaded)'}\n`, stderr: '', exitCode: 0 }
+    }
+    if (agentSub === 'memory') {
+      const facts = listMemoryFacts(vfs)
+      if (facts.length === 0) return { stdout: '(no durable memories stored)\n', stderr: '', exitCode: 0 }
+      const lines = facts.map((f) => `- [${f.id ?? 'mem'}] (${f.category ?? 'fact'}) ${redactSecrets(f.text)}`)
+      return { stdout: `${lines.join('\n')}\n`, stderr: '', exitCode: 0 }
+    }
+    if (agentSub === 'toolsets') {
+      const lines: string[] = ['Presets:']
+      for (const [name, groups] of Object.entries(TOOLSET_PRESETS)) {
+        lines.push(`  ${name.padEnd(10)} ${groups.join(', ')}`)
+      }
+      lines.push('', 'Groups:')
+      for (const [name, tools] of Object.entries(TOOLSET_MEMBERS)) {
+        lines.push(`  ${name.padEnd(15)} ${tools.join(', ')}`)
+      }
+      return { stdout: `${lines.join('\n')}\n`, stderr: '', exitCode: 0 }
+    }
     if (!opts.shell) return { stdout: '', stderr: 'cell agent: no shell available in this context\n', exitCode: 1 }
     return runAgent(vfs, args.slice(1), { cwd: opts.cwd, shell: opts.shell, ...(opts.jobShell ? { jobShell: opts.jobShell } : {}), onProgress: opts.onProgress, ...(opts.approve ? { approve: opts.approve } : {}) })
   }
@@ -277,7 +320,7 @@ export async function cellCommand(vfs: Vfs, args: string[], opts: { cwd: string;
 
   return {
     stdout:
-      'usage: cell <command>\n\npreview run the app right here: cell preview [dir] — static + Vercel-style api/\nagent   run the headless AI agent: cell agent "fix the failing test" [--steps N] [--resume <id>]\nsave    snapshot the whole workspace to object storage (tar.gz, SigV4 PUT)\nlist    snapshots in the bucket\nload    restore a snapshot: `cell load` (latest) or `cell load 3`\nstatus  configuration and workspace summary\n\nagent config: ~/.cell/agent.json — storage: ~/.cell/storage.json — env keys: ~/.cell/env.json\n',
+      'usage: cell <command>\n\npreview run the app right here: cell preview [dir] — static + Vercel-style api/\nagent   run the headless AI agent: cell agent "task" [--steps N] [--resume <id>] [--toolsets a,b] [--context-window N] [--thinking level] [--model id] [--json]\n        inspect: cell agent sessions | skills | memory | toolsets\nsave    snapshot the whole workspace to object storage (tar.gz, SigV4 PUT)\nlist    snapshots in the bucket\nload    restore a snapshot: `cell load` (latest) or `cell load 3`\nstatus  configuration and workspace summary\n\nagent config: ~/.cell/agent.json — hooks: ~/.cell/hooks.json — storage: ~/.cell/storage.json — env keys: ~/.cell/env.json\n',
     stderr: '',
     exitCode: sub === 'help' ? 0 : 1,
   }

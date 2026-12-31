@@ -85,6 +85,9 @@ describe('shell over VFS', () => {
     // real exports still flow through
     await shell.exec('export GOOD=1')
     expect((await shell.exec('echo $GOOD')).stdout.trim()).toBe('1')
+    // unset removes persisted session variables across commands
+    await shell.exec('unset GOOD')
+    expect((await shell.exec('echo "GOOD=${GOOD-unset}"')).stdout.trim()).toBe('GOOD=unset')
   })
 
   it('man rejects command injection in the page name', async () => {

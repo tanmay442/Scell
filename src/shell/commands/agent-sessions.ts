@@ -23,6 +23,17 @@ export interface SessionTurn {
   responseId?: string
 }
 
+export interface SessionUsageStats {
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  toolCalls: number
+  compactions: number
+  elapsedMs: number
+  fallbacksUsed?: number
+}
+
 export interface AgentSession {
   id: string
   /** model-generated short title for the sidebar (set lazily) */
@@ -43,6 +54,7 @@ export interface AgentSession {
   transcript: string[]
   turns: SessionTurn[]
   steps: number
+  usage?: SessionUsageStats
 }
 
 const MAX_TURNS = 40

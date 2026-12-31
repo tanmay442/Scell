@@ -22,6 +22,8 @@ interface PiProvider {
   models?: PiModel[]
 }
 
+const LOCAL_PROXY_KEY_SENTINEL = '__local_proxy__'
+
 interface ResolvedLocalProvider {
   id: string
   name: string
@@ -64,10 +66,11 @@ function isLocalhostUrl(url: string): boolean {
 
 function listLocalProviders(): ResolvedLocalProvider[] {
   const raw = readPiProviders()
-  const out: ResolvedLocalProvider[] = []
+  const out: Array<{ item: ResolvedLocalProvider; hasKey: boolean }> = []
   for (const [key, cfg] of Object.entries(raw)) {
     if (!cfg?.baseUrl || typeof cfg.baseUrl !== 'string' || cfg.baseUrl.trim() === '') continue
     const cleanBase = cfg.baseUrl.trim().replace(/\/+$/, '')
+    const hasKey = typeof cfg.apiKey === 'string' && cfg.apiKey.trim() !== ''
     const configuredModels = (cfg.models ?? [])
       .filter((m): m is PiModel => Boolean(m && typeof m.id === 'string' && m.id.trim() !== ''))
       .map((m) => ({
@@ -76,31 +79,42 @@ function listLocalProviders(): ResolvedLocalProvider[] {
         ...(typeof m.contextWindow === 'number' ? { contextWindow: m.contextWindow } : {}),
       }))
     out.push({
-      id: key,
-      name: formatProviderName(key),
-      provider: mapProviderKind(cfg.api),
-      baseURL: `/__proxy/provider/${encodeURIComponent(key)}`,
-      directBaseURL: cleanBase,
-      apiKey: typeof cfg.apiKey === 'string' ? cfg.apiKey : '',
-      configuredModels,
+      hasKey,
+      item: {
+        id: key,
+        name: formatProviderName(key),
+        provider: mapProviderKind(cfg.api),
+        baseURL: `/__proxy/provider/${encodeURIComponent(key)}`,
+        directBaseURL: cleanBase,
+        apiKey: hasKey ? LOCAL_PROXY_KEY_SENTINEL : '',
+        configuredModels,
+      },
     })
   }
   // Prefer remote API-keyed providers ahead of local loopback providers;
   // among remote keyed providers, prefer the richer configured catalog first.
-  return out.sort((a, b) => {
-    const score = (p: ResolvedLocalProvider) =>
-      (p.apiKey && !isLocalhostUrl(p.directBaseURL) ? 0 : 1)
-    const diff = score(a) - score(b)
-    if (diff !== 0) return diff
-    return b.configuredModels.length - a.configuredModels.length
-  })
+  return out
+    .sort((a, b) => {
+      const score = (e: { item: ResolvedLocalProvider; hasKey: boolean }) =>
+        e.hasKey && !isLocalhostUrl(e.item.directBaseURL) ? 0 : 1
+      const diff = score(a) - score(b)
+      if (diff !== 0) return diff
+      return b.item.configuredModels.length - a.item.configuredModels.length
+    })
+    .map((e) => e.item)
 }
 
-async function readBodyBuffer(req: IncomingMessage): Promise<Buffer | undefined> {
+async function readBodyBuffer(req: IncomingMessage, maxBytes?: number): Promise<Buffer | undefined> {
   if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return undefined
   const chunks: Buffer[] = []
+  let total = 0
   for await (const chunk of req) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+    total += buf.byteLength
+    if (maxBytes !== undefined && total > maxBytes) {
+      throw Object.assign(new Error('Request body too large'), { statusCode: 413 })
+    }
+    chunks.push(buf)
   }
   return chunks.length > 0 ? Buffer.concat(chunks) : undefined
 }
@@ -201,7 +215,7 @@ function localPiProvidersPlugin(): Plugin {
         })
 
         try {
-          const body = await readBodyBuffer(req)
+          const body = await readBodyBuffer(req, PUBLIC_FETCH_MAX_BYTES)
           const headers: Record<string, string> = {
             'user-agent': PUBLIC_FETCH_DEFAULT_UA,
             'accept-language': 'en-US,en;q=0.9',
@@ -221,6 +235,7 @@ function localPiProvidersPlugin(): Plugin {
           let method = req.method ?? 'GET'
           let currentBody: Uint8Array | undefined = body ? new Uint8Array(body) : undefined
           let upstream: Response | null = null
+          let exceededRedirects = false
 
           for (let hop = 0; hop <= PUBLIC_FETCH_MAX_REDIRECTS; hop++) {
             const check = await validatePublicTarget(currentUrl)
@@ -243,7 +258,20 @@ function localPiProvidersPlugin(): Plugin {
             if (upstream.status >= 300 && upstream.status < 400) {
               const loc = upstream.headers.get('location')
               if (!loc) break
-              currentUrl = new URL(loc, check.url).toString()
+              if (hop === PUBLIC_FETCH_MAX_REDIRECTS) {
+                upstream.body?.cancel().catch(() => {})
+                exceededRedirects = true
+                break
+              }
+              const nextUrl = new URL(loc, check.url)
+              if (nextUrl.origin !== check.url.origin) {
+                delete headers['authorization']
+              }
+              if (check.url.protocol === 'https:' && nextUrl.protocol === 'http:') {
+                delete headers['referer']
+              }
+              upstream.body?.cancel().catch(() => {})
+              currentUrl = nextUrl.toString()
               if (upstream.status === 303 || ((upstream.status === 301 || upstream.status === 302) && method === 'POST')) {
                 method = 'GET'
                 currentBody = undefined
@@ -253,9 +281,10 @@ function localPiProvidersPlugin(): Plugin {
             break
           }
 
-          if (!upstream) {
+          if (!upstream || exceededRedirects) {
             res.statusCode = 502
             res.setHeader('x-cell-proxy', '1')
+            res.setHeader('content-type', 'application/json')
             res.end(JSON.stringify({ error: 'Too many redirects' }))
             return
           }
@@ -295,7 +324,7 @@ function localPiProvidersPlugin(): Plugin {
             return
           }
           if (!res.headersSent) {
-            res.statusCode = 502
+            res.statusCode = (err as { statusCode?: number })?.statusCode ?? 502
             res.setHeader('x-cell-proxy', '1')
             res.setHeader('content-type', 'application/json')
           }
@@ -328,17 +357,34 @@ function localPiProvidersPlugin(): Plugin {
           res.end(JSON.stringify({ error: `Provider "${providerId}" not configured in ~/.pi/agent/models.json` }))
           return
         }
-        const targetUrl = `${cfg.baseUrl.trim().replace(/\/+$/, '')}${restPath}${query}`
+        const kind = mapProviderKind(cfg.api)
+        const searchParams = new URLSearchParams(query.startsWith('?') ? query.slice(1) : query)
         const headers: Record<string, string> = {}
         for (const [k, v] of Object.entries(req.headers)) {
           const lower = k.toLowerCase()
           if (!FORWARD_REQ_HEADERS.has(lower) || v === undefined) continue
           headers[lower] = Array.isArray(v) ? v.join(', ') : v
         }
-        // Inject configured apiKey if caller omitted auth header
-        if (!headers.authorization && !headers['x-api-key'] && cfg.apiKey) {
-          headers.authorization = `Bearer ${cfg.apiKey}`
+        const sentinelAuth = headers.authorization === `Bearer ${LOCAL_PROXY_KEY_SENTINEL}`
+        const sentinelApiKey = headers['x-api-key'] === LOCAL_PROXY_KEY_SENTINEL
+        const sentinelQueryKey = searchParams.get('key') === LOCAL_PROXY_KEY_SENTINEL
+        const needsKeyInjection =
+          (!headers.authorization || sentinelAuth) &&
+          (!headers['x-api-key'] || sentinelApiKey) &&
+          (!searchParams.has('key') || sentinelQueryKey)
+        if (needsKeyInjection && cfg.apiKey) {
+          if (sentinelAuth) delete headers.authorization
+          if (sentinelApiKey) delete headers['x-api-key']
+          if (kind === 'anthropic') {
+            headers['x-api-key'] = cfg.apiKey
+          } else if (kind === 'gemini') {
+            searchParams.set('key', cfg.apiKey)
+          } else {
+            headers.authorization = `Bearer ${cfg.apiKey}`
+          }
         }
+        const finalQuery = searchParams.toString()
+        const targetUrl = `${cfg.baseUrl.trim().replace(/\/+$/, '')}${restPath}${finalQuery ? `?${finalQuery}` : ''}`
 
         const abort = new AbortController()
         res.on('close', () => {

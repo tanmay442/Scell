@@ -10,11 +10,16 @@ import {
   runTool,
   loadCustomTools,
   approvalFor,
+  expand,
   type CustomToolDef,
+  type DelegateOptions,
+  type DelegateResult,
   type ToolCall,
   type ToolInfo,
   type ToolResult,
 } from './agent-tools'
+import { loadProjectContext } from './agent-project-context'
+import { loadDeclarativeHooks, mergeAgentHooks } from './agent-hooks'
 import { loadSkills, skillIndex } from './agent-skills'
 import { memoryPromptBlock, readBotIdentity } from './agent-memory'
 import { readPlan, formatPlan } from './agent-schedule'
@@ -29,12 +34,24 @@ import {
   setMetaPendingUser,
   setMetaResumeFlush,
   isOpenAIShaped,
+  isFallbackTriggerError,
   type AgentConfig,
+  type FallbackTarget,
   type ImageAttachment,
   type ProviderKind,
   type ProviderState,
   type TokenUsage,
 } from './agent-providers'
+import {
+  COMPACT_AT_CHARS,
+  applyCompaction,
+  compactThresholdChars,
+  estimateContextChars,
+  isContextOverflowError,
+  pruneOldToolOutputs,
+  summarizeTurnsStructured,
+} from './agent-context'
+import { filterToolEntries } from './agent-toolsets'
 
 /**
  * `cell agent` — a headless agentic harness that lives where the agent works:
@@ -82,7 +99,7 @@ const BASE_SYSTEM_PROMPT = `You are a capable, autonomous AI software engineer a
 
 ## When you do act
 - Inspect before changing, make small verifiable moves, run the checks, and say plainly what you did at the end.
-- Prefer native file tools for speed and accuracy: use \`grep\` and \`glob\` for code search, \`multi_edit\` for atomic multi-hunk/multi-file edits, \`web_search\` and \`web_fetch\` for searching and reading public web pages, \`checkpoint_save\` before risky refactors, \`plan_write\` for multi-step tasks, and \`mcp_list\`/\`mcp_call\` for configured MCP servers. Batch independent read/search/delegate calls in one turn — they execute in parallel.
+- Prefer native file tools for speed and accuracy: use \`grep\`, \`glob\`, \`outline\`, \`repo_map\`, and \`diff_files\` for code navigation and search, \`multi_edit\` or \`patch\` for atomic multi-hunk/multi-file edits, \`web_search\` and \`web_fetch\` for searching and reading public web pages, \`checkpoint_save\` before risky refactors, \`plan_write\` for multi-step tasks, and \`mcp_list\`/\`mcp_call\` for configured MCP servers. Batch independent read/search/delegate calls in one turn — they execute in parallel.
 - Closed-loop learning: when you solve a complex, repeatable workflow, capture or refine it as a procedural skill with \`skill_save\`. Record lasting user preferences with \`memory_save\` / \`profile_update\`.
 - Your workspace for this thread is named below. Files you create for the user go there by default; other projects under ~ stay reachable by path when a task points at them.
 
@@ -165,6 +182,9 @@ function readConfig(vfs: Vfs): { config: AgentConfig } | { error: string } {
       max_output_tokens?: number
       permission?: string
       thinking?: string
+      contextWindow?: number
+      toolsets?: unknown
+      fallbacks?: unknown
     }
     if (parsed.provider !== undefined && !(KNOWN_PROVIDERS as readonly string[]).includes(parsed.provider)) {
       return { error: `cell agent: unknown provider '${parsed.provider}' (use meta, anthropic, openai, gemini or compat)\n` }
@@ -192,6 +212,34 @@ function readConfig(vfs: Vfs): { config: AgentConfig } | { error: string } {
       if (!apiKey) apiKey = 'cell-local'
     } else if (!apiKey) return { error: 'cell agent: apiKey missing in ~/.cell/agent.json\n' }
     const maxOutput = typeof parsed.max_output_tokens === 'number' ? parsed.max_output_tokens : undefined
+    const contextWindow =
+      typeof parsed.contextWindow === 'number' && Number.isFinite(parsed.contextWindow) && parsed.contextWindow > 0
+        ? Math.floor(parsed.contextWindow)
+        : undefined
+    const toolsets = Array.isArray(parsed.toolsets)
+      ? parsed.toolsets.filter((t): t is string => typeof t === 'string' && t.trim() !== '')
+      : undefined
+    const fallbacks: FallbackTarget[] = []
+    if (Array.isArray(parsed.fallbacks)) {
+      for (const rawFb of parsed.fallbacks) {
+        if (!rawFb || typeof rawFb !== 'object') continue
+        const fb = rawFb as Record<string, unknown>
+        if (typeof fb.provider !== 'string' || !(KNOWN_PROVIDERS as readonly string[]).includes(fb.provider)) continue
+        if (typeof fb.model !== 'string' || fb.model.trim() === '') continue
+        const fbProvider = fb.provider as ProviderKind
+        let fbKey = typeof fb.apiKey === 'string' ? fb.apiKey : undefined
+        if (!fbKey && fbProvider === provider) fbKey = apiKey
+        if (!fbKey && fbProvider === 'meta') fbKey = hostMetaKey() ?? undefined
+        if (fbProvider === 'compat' && !fbKey) fbKey = 'cell-local'
+        fallbacks.push({
+          provider: fbProvider,
+          model: fb.model.trim(),
+          ...(fbKey !== undefined ? { apiKey: fbKey } : {}),
+          ...(typeof fb.baseURL === 'string' && fb.baseURL.trim() !== '' ? { baseURL: fb.baseURL.trim() } : {}),
+          ...(typeof fb.max_output_tokens === 'number' ? { maxOutputTokens: fb.max_output_tokens } : {}),
+        })
+      }
+    }
     return {
       config: {
         provider,
@@ -203,6 +251,9 @@ function readConfig(vfs: Vfs): { config: AgentConfig } | { error: string } {
         ...(typeof parsed.thinking === 'string' && parsed.thinking !== '' ? { thinking: parsed.thinking } : {}),
         ...(parsed.baseURL !== undefined ? { baseURL: parsed.baseURL } : {}),
         ...(maxOutput !== undefined ? { maxOutputTokens: maxOutput } : {}),
+        ...(contextWindow !== undefined ? { contextWindow } : {}),
+        ...(toolsets !== undefined && toolsets.length > 0 ? { toolsets } : {}),
+        ...(fallbacks.length > 0 ? { fallbacks } : {}),
       },
     }
   } catch {
@@ -221,6 +272,14 @@ function toolSummary(call: ToolCall): string {
   if (call.input.path !== undefined) return String(call.input.path)
   if (call.input.cwd !== undefined) return String(call.input.cwd)
   return JSON.stringify(call.input).slice(0, 120)
+}
+
+export interface AgentHooks {
+  /** Return `{ block: true, reason }` to cancel a tool call before execution */
+  preTool?: (call: ToolCall) => Promise<{ block?: boolean; reason?: string } | void> | { block?: boolean; reason?: string } | void
+  postTool?: (call: ToolCall, result: ToolResult) => Promise<void> | void
+  preCompact?: (contextChars: number) => Promise<void> | void
+  sessionEnd?: (info: { sessionId: string; exitCode: number; steps: number; toolCalls: number; compactions: number }) => Promise<void> | void
 }
 
 export interface RunAgentOpts {
@@ -260,6 +319,12 @@ export interface RunAgentOpts {
   egressPolicy?: EgressPolicy
   /** Optional callback receiving per-turn token usage when reported by the provider */
   onUsage?: (usage: TokenUsage) => void
+  /** Optional toolset filter override (presets, groups, tool names, or -exclusions) */
+  toolsets?: string[]
+  /** Optional context window token budget override for dynamic compaction */
+  contextWindow?: number
+  /** Optional lifecycle hooks (preTool, postTool, preCompact, sessionEnd) */
+  hooks?: AgentHooks
 }
 
 /**
@@ -295,38 +360,73 @@ export async function generateSessionTitle(vfs: Vfs, id: string): Promise<string
 
 /** The agent loop. Returns the full transcript for the terminal. */
 export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Promise<CommandResult> {
-  const valueFlags = new Set(['--steps', '--max-steps', '-s', '--resume', '--session'])
   const words: string[] = []
   let maxSteps = opts.maxSteps ?? DEFAULT_MAX_STEPS
   let resumeId: string | null = null
+  let cliToolsets: string[] | undefined
+  let cliContextWindow: number | undefined
+  let cliThinking: string | undefined
+  let cliModel: string | undefined
+  let jsonOutput = false
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
     if (arg === '--resume' || arg === '--session') {
       resumeId = args[++i] ?? null
       continue
     }
-    if (arg.startsWith('-')) {
-      if (valueFlags.has(arg)) {
-        maxSteps = parseInt(args[++i] ?? '', 10) || DEFAULT_MAX_STEPS
-      } else if (arg === '--help' || arg === '-h') {
-        return {
-          stdout: [
-            'usage: cell agent "do something in this workspace" [--steps N] [--resume <id>]',
-            '',
-            '  /commit, /preview     slash commands from ~/.cell/commands/*.md',
-            '  --resume <id>         continue a session in ~/.cell/sessions/',
-            '  --steps N             step budget (default: no limit)',
-            '',
-            'config: ~/.cell/agent.json { provider: meta|anthropic|openai|compat, model, apiKey?, baseURL?, permission: full|ask }',
-            'tools: bash/read/edit/write/ls/load_skill + ~/.cell/tools/*.json',
-            'skills: ~/.cell/skills/<name>/SKILL.md (+ <project>/.cell/skills/ override)',
-          ].join('\n') + '\n',
-          stderr: '',
-          exitCode: 0,
-        }
-      }
+    if (arg === '--steps' || arg === '--max-steps' || arg === '-s') {
+      maxSteps = parseInt(args[++i] ?? '', 10) || DEFAULT_MAX_STEPS
       continue
     }
+    if (arg === '--toolsets') {
+      const rawTs = args[++i] ?? ''
+      const parsedTs = rawTs.split(',').map((s) => s.trim()).filter(Boolean)
+      if (parsedTs.length > 0) cliToolsets = parsedTs
+      continue
+    }
+    if (arg === '--context-window') {
+      const n = parseInt(args[++i] ?? '', 10)
+      if (Number.isFinite(n) && n > 0) cliContextWindow = n
+      continue
+    }
+    if (arg === '--thinking') {
+      const val = (args[++i] ?? '').trim()
+      if (val) cliThinking = val
+      continue
+    }
+    if (arg === '--model') {
+      const val = (args[++i] ?? '').trim()
+      if (val) cliModel = val
+      continue
+    }
+    if (arg === '--json') {
+      jsonOutput = true
+      continue
+    }
+    if (arg === '--help' || arg === '-h') {
+      return {
+        stdout: [
+          'usage: cell agent "do something in this workspace" [flags]',
+          '       cell agent sessions | skills | memory | toolsets',
+          '',
+          '  /commit, /preview, /learn   slash commands (+ ~/.cell/commands/*.md)',
+          '  --resume <id>               continue a session in ~/.cell/sessions/',
+          '  --steps N                   step budget (default: no limit)',
+          '  --toolsets a,b              filter tools by preset/group/name (e.g. coding, -shell)',
+          '  --context-window N          token budget for automatic compaction',
+          '  --thinking <level>          off | minimal | low | medium | high',
+          '  --model <id>                override configured model for this run',
+          '  --json                      emit structured JSON result',
+          '',
+          'config: ~/.cell/agent.json { provider: meta|anthropic|openai|gemini|compat, model, apiKey?, baseURL?, permission: full|ask, toolsets?, contextWindow?, fallbacks? }',
+          'hooks:  ~/.cell/hooks.json { preTool?, postTool?, sessionEnd? }',
+          'skills: ~/.cell/skills/<name>/SKILL.md (+ <project>/.cell/skills/ override)',
+        ].join('\n') + '\n',
+        stderr: '',
+        exitCode: 0,
+      }
+    }
+    if (arg.startsWith('-')) continue
     words.push(arg)
   }
   let prompt = words.join(' ').trim()
@@ -366,11 +466,23 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
   const expanded = expandSlashCommand(vfs, opts.cwd, prompt)
   prompt = expanded.prompt
 
-  const { config } = configured
+  const baseConfig = configured.config
+  const config: AgentConfig = {
+    ...baseConfig,
+    ...(cliModel !== undefined ? { model: cliModel } : {}),
+    ...(cliThinking !== undefined ? { thinking: cliThinking } : {}),
+  }
+  const activeToolsets = cliToolsets ?? opts.toolsets ?? config.toolsets
+  let activeConfig: AgentConfig = config
+  const compactLimit = compactThresholdChars({ contextWindowTokens: cliContextWindow ?? opts.contextWindow ?? config.contextWindow })
+  const declarativeHooks = loadDeclarativeHooks(vfs, opts.shell, opts.cwd)
+  const hooks = mergeAgentHooks(declarativeHooks.hooks, opts.hooks)
   // registryEntries is the single source of truth for custom tools (P0-1):
   // the loader inside already drops shadows/duplicates with warnings —
   // rebuild the same map here so runTool resolves exactly what was listed.
-  let { entries, warnings } = registryEntries(vfs)
+  const loadedReg = registryEntries(vfs)
+  let entries = filterToolEntries(loadedReg.entries, activeToolsets)
+  const warnings = loadedReg.warnings
   let customTools = new Map<string, CustomToolDef>(loadCustomTools(vfs).tools.map((tool) => [tool.name, tool]))
   const { skills, warnings: skillWarnings } = loadSkills(vfs, opts.cwd)
   const skillBodies = new Map(skills.map((skill) => [skill.name, `# ${skill.name}\n\n${skill.body}`]))
@@ -380,7 +492,8 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
   // the web UI, Telegram and headless runs — threads differ, the bot doesn't
   const bot = readBotIdentity(vfs)
   const memoryBlock = memoryPromptBlock(vfs)
-  const systemPrompt = `${BASE_SYSTEM_PROMPT}\n\nYou are ${bot.name}, the user's continuous assistant across sessions. Use history_search to recall prior threads, memory_save / profile_update for durable user context, skill_save for reusable workflows, and delegate for parallelizable sub-tasks. Timezone: ${bot.timezone}.\n\nWorkspace directory: ${opts.cwd} (relative paths resolve here; other projects under ~ stay reachable by absolute path).${memoryBlock === '' ? '' : `\n\n${memoryBlock}`}\n\nSkills (one line each — use load_skill for the full body when needed):\n${skillIndex(skills)}\n\nCustom tools: ${[...customTools.keys()].join(', ') || '(none)'} — declared in ~/.cell/tools/*.json.`
+  const projectCtx = loadProjectContext(vfs, opts.cwd)
+  const systemPrompt = `${BASE_SYSTEM_PROMPT}\n\nYou are ${bot.name}, the user's continuous assistant across sessions. Use history_search / history_read to recall prior threads, memory_save / profile_update for durable user context, skill_manage for reusable skill bundles, outline / repo_map / diff_files for code navigation, patch for atomic multi-file V4A edits, and delegate / delegate_batch for parallel sub-tasks. Timezone: ${bot.timezone}.\n\nWorkspace directory: ${opts.cwd} (relative paths resolve here; other projects under ~ stay reachable by absolute path).${projectCtx.text === '' ? '' : `\n\n${projectCtx.text}`}${memoryBlock === '' ? '' : `\n\n${memoryBlock}`}\n\nSkills (one line each — use load_skill for the full body when needed):\n${skillIndex(skills)}\n\nCustom tools: ${[...customTools.keys()].join(', ') || '(none)'} — declared in ~/.cell/tools/*.json.`
 
   // first-turn images only: a resumed chain already carries them server-side
   const state: ProviderState = resumeId !== null ? emptyProviderState() : newProviderState(expanded.prompt, opts.images ?? [])
@@ -404,7 +517,9 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
   if (resumeId === null && expanded.command) transcript[0] += ` [/${expanded.command}]`
   for (const warning of warnings) transcript.push(`agent warning: ${warning}`)
   for (const warning of skillWarnings) transcript.push(`agent warning: ${warning}`)
+  for (const warning of declarativeHooks.warnings) transcript.push(`agent warning: ${warning}`)
   if (skills.length > 0) transcript.push(`skills: ${skills.map((s) => s.name).join(', ')} (load_skill for the body)`)
+  if (projectCtx.files.length > 0) transcript.push(`project context: ${projectCtx.files.join(', ')}`)
 
   // image bytes never touch the session file: record names only, so a
   // resumed run knows pictures were there without replaying megabytes
@@ -418,18 +533,25 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
   const delegate =
     depth >= 1
       ? undefined
-      : async (task: string): Promise<{ text: string; steps: number } | { error: string }> => {
+      : async (task: string, delOpts?: DelegateOptions): Promise<DelegateResult | { error: string }> => {
           // fresh session (no --resume): the child gets its own
           // agent-<stamp>-<rand> id, searchable via history_search later
           let childSessionId = ''
-          const child = await runAgent(vfs, [`Sub-task from the parent agent (answer with the result, nothing else):\n\n${task}`], {
+          const rolePrefix = delOpts?.role ? `Role: ${delOpts.role}\n` : ''
+          const childMaxSteps = delOpts?.maxSteps !== undefined ? Math.min(20, Math.max(1, Math.floor(delOpts.maxSteps))) : 12
+          const t0 = Date.now()
+          const child = await runAgent(vfs, [`${rolePrefix}Sub-task from the parent agent (answer with the result, nothing else):\n\n${task}`], {
             cwd: opts.cwd,
             shell: opts.shell,
             approve: opts.approve,
             approveTimeoutMs: opts.approveTimeoutMs,
             signal: opts.signal,
-            maxSteps: 12,
+            maxSteps: childMaxSteps,
             delegateDepth: depth + 1,
+            checkpoints,
+            ...(delOpts?.toolsets !== undefined && delOpts.toolsets.length > 0 ? { toolsets: delOpts.toolsets } : {}),
+            ...(opts.egressPolicy !== undefined ? { egressPolicy: opts.egressPolicy } : {}),
+            ...(opts.onUsage !== undefined ? { onUsage: opts.onUsage } : {}),
             ...(opts.chatId !== undefined ? { chatId: opts.chatId } : {}),
             ...(opts.threadId !== undefined ? { threadId: opts.threadId } : {}),
             onSession: (id) => {
@@ -448,7 +570,7 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
             const loaded = loadSession(vfs, childSessionId)
             if (!('error' in loaded)) childSteps = loaded.session.steps
           }
-          return { text: child.stdout.trim().slice(-8000), steps: childSteps }
+          return { text: child.stdout.trim().slice(-8000), steps: childSteps, elapsedMs: Date.now() - t0 }
         }
   // strip a .json suffix so --resume x.json does not save x.json.json (P1-5)
   const id = resumeId !== null ? resumeId.replace(/\.json$/, '') : sessionId()
@@ -457,7 +579,7 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
   const checkpoints = opts.checkpoints ?? new VfsCheckpointManager(vfs)
   const refreshRegistry = () => {
     const freshReg = registryEntries(vfs)
-    entries = freshReg.entries
+    entries = filterToolEntries(freshReg.entries, activeToolsets)
     customTools = new Map<string, CustomToolDef>(loadCustomTools(vfs).tools.map((tool) => [tool.name, tool]))
     deps.customTools = customTools
     const freshSkills = loadSkills(vfs, opts.cwd).skills
@@ -494,15 +616,19 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
     'ls',
     'grep',
     'glob',
+    'outline',
+    'repo_map',
+    'diff_files',
     'load_skill',
     'skill_list',
     'skill_search',
     'tool_list',
     'memory_list',
     'memory_search',
+    'history_read',
     'plan_read',
   ])
-  const readToolCache = new Map<string, { stamp: string; result: ToolResult; step: number }>()
+  const readToolCache = new Map<string, { stamp: string; result: ToolResult; step: number; absPath?: string }>()
   /** Doom-loop & consecutive-error tracker: catches stuck agents repeating identical calls. */
   const recentCallCounts = new Map<string, { count: number; errors: number }>()
 
@@ -522,7 +648,7 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
    *   unrelated files or session persistence never invalidate unchanged reads!
    * - directory/search/index tools key on `vfs.revision()`. */
   const cacheStampFor = (call: ToolCall): string | null => {
-    if (call.name === 'read' && typeof call.input.path === 'string') {
+    if ((call.name === 'read' || call.name === 'outline') && typeof call.input.path === 'string') {
       const raw = call.input.path.trim()
       const abs = raw === '~'
         ? '/home/user'
@@ -543,8 +669,29 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
   }
 
   const executeToolCached = async (call: ToolCall, stepNum: number): Promise<ToolResult> => {
+    if (activeToolsets && activeToolsets.length > 0 && !entries.some((e) => e.name === call.name)) {
+      return {
+        id: call.id,
+        content: `refused: tool '${call.name}' is not enabled in this run's toolset`,
+        isError: true,
+      }
+    }
+    if (hooks?.preTool) {
+      const decision = await hooks.preTool(call)
+      if (decision?.block) {
+        const blocked: ToolResult = {
+          id: call.id,
+          content: `blocked by preTool hook: ${decision.reason ?? 'policy denied'}`,
+          isError: true,
+        }
+        await hooks.postTool?.(call, blocked)
+        return blocked
+      }
+    }
     const key = canonicalCallKey(call)
-    const stamp = CACHEABLE_READ_TOOLS.has(call.name) ? cacheStampFor(call) : null
+    const isCacheable = CACHEABLE_READ_TOOLS.has(call.name)
+    const stamp = isCacheable ? cacheStampFor(call) : null
+    const readAbsPath = call.name === 'read' && typeof call.input.path === 'string' ? expand(call.input.path, opts.cwd) : undefined
     let result: ToolResult
     if (stamp !== null) {
       const hit = readToolCache.get(key)
@@ -560,11 +707,35 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
         result = await runTool(deps, call)
         if (!result.isError) {
           if (readToolCache.size > 128) readToolCache.clear()
-          readToolCache.set(key, { stamp, result, step: stepNum })
+          readToolCache.set(key, { stamp, result, step: stepNum, ...(readAbsPath !== undefined ? { absPath: readAbsPath } : {}) })
         }
       }
     } else {
       result = await runTool(deps, call)
+      if (call.name === 'write' || call.name === 'edit' || call.name === 'multi_edit') {
+        const touched = new Set<string>()
+        const defaultPath = typeof call.input.path === 'string' && call.input.path.trim() !== '' ? call.input.path : undefined
+        if (defaultPath !== undefined) touched.add(expand(defaultPath, opts.cwd))
+        if (Array.isArray(call.input.edits)) {
+          for (const e of call.input.edits as Array<{ path?: unknown }>) {
+            const raw = typeof e?.path === 'string' && e.path.trim() !== '' ? e.path : defaultPath
+            if (raw !== undefined) touched.add(expand(raw, opts.cwd))
+          }
+        }
+        for (const [k, entry] of readToolCache) {
+          if (!k.startsWith('read:')) {
+            readToolCache.delete(k)
+          } else if (entry.absPath !== undefined && touched.has(entry.absPath)) {
+            readToolCache.delete(k)
+          }
+        }
+      } else if (call.name === 'tool_register' || call.name === 'tool_delete' || call.name === 'skill_save' || call.name === 'skill_delete' || call.name === 'skill_manage' || call.name === 'skill_install') {
+        for (const k of readToolCache.keys()) {
+          if (!k.startsWith('read:')) readToolCache.delete(k)
+        }
+      } else {
+        readToolCache.clear()
+      }
     }
 
     // Doom-loop / thrash guard: nudge after 3 identical failing calls or 4 identical repeats
@@ -578,10 +749,43 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
         content: `${result.content}\n\n[loop-guard: this exact ${call.name} call has repeated ${tracker.count} times (${tracker.errors} errors). Stop retrying the same arguments — inspect the root cause, read the relevant file/error carefully, or choose a different approach.]`,
       }
     }
+    if (hooks?.postTool) {
+      await hooks.postTool(call, result)
+    }
     return result
   }
 
   opts.onSession?.(id)
+
+  const runStartMs = Date.now()
+  const totalUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+  let toolCallsCount = 0
+  let compactionsCount = 0
+  let fallbacksUsed = 0
+  let overflowRecoveries = 0
+  const usedFallbacks = new Set<string>()
+
+  const currentUsage = () => ({
+    ...totalUsage,
+    toolCalls: toolCallsCount,
+    compactions: compactionsCount,
+    elapsedMs: Date.now() - runStartMs,
+    ...(fallbacksUsed > 0 ? { fallbacksUsed } : {}),
+  })
+
+  const formatResult = (exitCode: number, reply = '', error?: string): CommandResult => {
+    if (!jsonOutput) return { stdout: `${transcript.join('\n')}\n`, stderr: '', exitCode }
+    const payload = {
+      sessionId: id,
+      exitCode,
+      provider: activeConfig.provider,
+      model: activeConfig.model,
+      reply: redactSecrets(reply),
+      ...(error ? { error: redactSecrets(error) } : {}),
+      usage: currentUsage(),
+    }
+    return { stdout: `${JSON.stringify(payload, null, 2)}\n`, stderr: '', exitCode }
+  }
 
   const persist = (steps: number, runFinished = false) => {
     try {
@@ -595,10 +799,50 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
         ...(existing.session.archived !== undefined ? { archived: existing.session.archived } : {}),
         ...(existing.session.locked !== undefined ? { locked: existing.session.locked } : {}),
       }
-      saveSession(vfs, { id, startedAt, provider: config.provider, model: config.model, prompt: sessionPrompt, transcript, turns, steps, ...meta, ...(runFinished ? {} : { liveRun: true }) })
+      saveSession(vfs, {
+        id,
+        startedAt,
+        provider: activeConfig.provider,
+        model: activeConfig.model,
+        prompt: sessionPrompt,
+        transcript,
+        turns,
+        steps,
+        usage: currentUsage(),
+        ...meta,
+        ...(runFinished ? {} : { liveRun: true }),
+      })
     } catch {
       // sessions are best-effort — the transcript still returns
     }
+  }
+
+  const runCompaction = async (force: boolean): Promise<boolean> => {
+    const beforeChars = estimateContextChars(state, turns, activeConfig.provider)
+    await hooks?.preCompact?.(beforeChars)
+    if (!force) {
+      const pruned = pruneOldToolOutputs(state, activeConfig.provider)
+      if (pruned.pruned) readToolCache.clear()
+      if (estimateContextChars(state, turns, activeConfig.provider) <= compactLimit) {
+        return false
+      }
+    }
+    const keepTail = turns.length > 6 ? 4 : 0
+    const older = keepTail > 0 ? turns.slice(0, turns.length - keepTail) : turns
+    const recent = keepTail > 0 ? turns.slice(turns.length - keepTail) : []
+    const activePlan = readPlan(vfs, id)
+    const activePlanText = activePlan ? formatPlan(activePlan) : null
+    const { summary, usedFallback } = await summarizeTurnsStructured(activeConfig, older, activePlanText, opts.signal)
+    applyCompaction(state, activeConfig.provider, summary, recent, rebuildState)
+    readToolCache.clear()
+    turns = [{ role: 'user', text: summary }, ...recent]
+    compactionsCount++
+    transcript.push(
+      usedFallback
+        ? 'agent: context compacted via deterministic checkpoint (recent turns + plan preserved), continuing'
+        : 'agent: context compacted — earlier turns summarized (recent turns + plan preserved), continuing',
+    )
+    return true
   }
 
   let lastCompactStep = -10
@@ -606,40 +850,89 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
     if (opts.signal?.aborted) {
       transcript.push('agent: stopped by user')
       persist(step, true)
-      return { stdout: `${transcript.join('\n')}\n`, stderr: '', exitCode: 0 }
+      return formatResult(0, '', 'stopped by user')
     }
-    // Two-stage smart compaction:
-    // Stage 1 (free, zero LLM call): prune oversized tool outputs from turns > 6 steps old.
-    // Stage 2 (sliding-window LLM summary): keep recent 4 turns verbatim + active TaskPlan!
     const manualCompact = opts.shouldCompact?.() === true
-    if (step > 1 && (manualCompact || (step - lastCompactStep >= 3 && contextSize(state, turns, config.provider) > COMPACT_AT_CHARS))) {
-      if (!manualCompact) {
-        pruneOldToolOutputs(state, config.provider)
+    if (step > 1 && (manualCompact || (step - lastCompactStep >= 3 && estimateContextChars(state, turns, activeConfig.provider) > compactLimit))) {
+      if (await runCompaction(manualCompact)) {
+        lastCompactStep = step
       }
-      if (manualCompact || contextSize(state, turns, config.provider) > COMPACT_AT_CHARS) {
-        const keepTail = turns.length > 6 ? 4 : 0
-        const older = keepTail > 0 ? turns.slice(0, turns.length - keepTail) : turns
-        const recent = keepTail > 0 ? turns.slice(turns.length - keepTail) : []
-        const summary = await summarizeTurns(config, older, entries)
-        if (summary !== null) {
-          const activePlan = readPlan(vfs, id)
-          const planSuffix = activePlan ? `\n\n[active task plan]\n${formatPlan(activePlan)}` : ''
-          const fullSummary = `${summary}${planSuffix}`
-          applyCompaction(state, config.provider, fullSummary, recent)
-          turns = [{ role: 'user', text: fullSummary }, ...recent]
-          transcript.push('agent: context compacted — earlier turns summarized (recent turns + plan preserved), continuing')
-          lastCompactStep = step
+    }
+    opts.onContext?.(estimateContextChars(state, turns, activeConfig.provider))
+    let model = await callModel(activeConfig, state, entries, systemPrompt, opts.onProgress, turns, opts.signal)
+
+    if ('error' in model && isContextOverflowError(model.error) && overflowRecoveries < 2 && turns.length > 1 && !opts.signal?.aborted) {
+      overflowRecoveries++
+      transcript.push('agent: context overflow detected — compacted context and retrying')
+      await runCompaction(true)
+      lastCompactStep = step
+      model = await callModel(activeConfig, state, entries, systemPrompt, opts.onProgress, turns, opts.signal)
+    }
+
+    if ('error' in model && isFallbackTriggerError(model.error) && !opts.signal?.aborted && config.fallbacks?.length) {
+      for (const fb of config.fallbacks) {
+        const fbKey = `${fb.provider}/${fb.model}/${fb.baseURL ?? ''}`
+        if (usedFallbacks.has(fbKey)) continue
+        if (fb.provider === activeConfig.provider && fb.model === activeConfig.model && (fb.baseURL ?? '') === (activeConfig.baseURL ?? '')) {
+          continue
+        }
+        usedFallbacks.add(fbKey)
+        const candidateConfig: AgentConfig = {
+          ...activeConfig,
+          provider: fb.provider,
+          model: fb.model,
+          apiKey: fb.apiKey ?? (fb.provider === activeConfig.provider ? activeConfig.apiKey : ''),
+          ...(fb.baseURL !== undefined ? { baseURL: fb.baseURL } : { baseURL: undefined }),
+          ...(fb.maxOutputTokens !== undefined ? { maxOutputTokens: fb.maxOutputTokens } : {}),
+        }
+        const candidateState: ProviderState =
+          fb.provider === activeConfig.provider
+            ? {
+                anthropicMessages: [...state.anthropicMessages],
+                openaiMessages: [...state.openaiMessages],
+                geminiContents: [...state.geminiContents],
+                metaResponseId: state.metaResponseId,
+                metaFirstInput: state.metaFirstInput,
+                metaPendingUser: state.metaPendingUser,
+                metaPendingOutputs: state.metaPendingOutputs,
+              }
+            : emptyProviderState()
+        if (fb.provider !== activeConfig.provider) {
+          rebuildState(candidateState, fb.provider, turns, null)
+          if (fb.provider === 'meta' && turns.length > 0 && turns[turns.length - 1].role === 'user') {
+            setMetaPendingUser(candidateState, turns[turns.length - 1].text)
+          }
+        }
+        const fbResult = await callModel(candidateConfig, candidateState, entries, systemPrompt, opts.onProgress, turns, opts.signal)
+        if (!('error' in fbResult)) {
+          activeConfig = candidateConfig
+          state.anthropicMessages = candidateState.anthropicMessages
+          state.openaiMessages = candidateState.openaiMessages
+          state.geminiContents = candidateState.geminiContents
+          state.metaResponseId = candidateState.metaResponseId
+          state.metaFirstInput = candidateState.metaFirstInput
+          state.metaPendingUser = candidateState.metaPendingUser
+          state.metaPendingOutputs = candidateState.metaPendingOutputs
+          model = fbResult
+          fallbacksUsed++
+          transcript.push(`agent: switched to fallback ${candidateConfig.provider}/${candidateConfig.model}`)
+          break
         }
       }
     }
-    opts.onContext?.(contextSize(state, turns, config.provider))
-    const model = await callModel(config, state, entries, systemPrompt, opts.onProgress, turns, opts.signal)
+
     if ('error' in model) {
       transcript.push(`agent ✗ ${redactSecrets(model.error)}`)
       persist(step, true)
-      return { stdout: `${transcript.join('\n')}\n`, stderr: '', exitCode: 1 }
+      return formatResult(1, '', model.error)
     }
-    if (model.usage) opts.onUsage?.(model.usage)
+    if (model.usage) {
+      totalUsage.inputTokens += model.usage.inputTokens
+      totalUsage.outputTokens += model.usage.outputTokens
+      totalUsage.cacheReadTokens += model.usage.cacheReadTokens ?? 0
+      totalUsage.cacheWriteTokens += model.usage.cacheWriteTokens ?? 0
+      opts.onUsage?.(model.usage)
+    }
 
     if (model.text.trim().length > 0 && model.calls.length === 0) {
       transcript.push(`\n${redactSecrets(model.text.trim())}`)
@@ -650,11 +943,15 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
           ? { responseId: (model as { responseId?: string }).responseId }
           : {}),
       })
-      recordAssistantMessage(state, config.provider, model.text, model.calls)
-      capLiveState(state)
+      recordAssistantMessage(state, activeConfig.provider, model.text, model.calls)
+      if (capLiveState(state)) readToolCache.clear()
+      if (depth === 0 && toolCallsCount >= 8) {
+        transcript.push(`tip: ${toolCallsCount} tool calls ran — run /learn to distill reusable skills or memories`)
+      }
       transcript.push(`session ${id} — resume with \`cell agent --resume ${id} "…"\``)
       persist(step, true)
-      return { stdout: `${transcript.join('\n')}\n`, stderr: '', exitCode: 0 }
+      await hooks?.sessionEnd?.({ sessionId: id, exitCode: 0, steps: step, toolCalls: toolCallsCount, compactions: compactionsCount })
+      return formatResult(0, model.text.trim())
     }
     if (model.text.trim().length > 0) transcript.push(`⏺ ${clip(redactSecrets(model.text.trim()), 4)}`)
 
@@ -663,16 +960,19 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
       // execute with made-up arguments, so discard them and ask to continue
       transcript.push('agent: model output truncated — continuing briefly')
       turns.push({ role: 'assistant', text: model.text })
-      if (config.provider === 'anthropic') {
+      if (model.text.trim() !== '') {
+        recordAssistantMessage(state, activeConfig.provider, model.text, [])
+      }
+      if (activeConfig.provider === 'anthropic') {
         state.anthropicMessages.push({
           role: 'user',
           content: 'Your previous output was truncated by max_tokens. Continue briefly from where you left off.',
         })
         turns.push({ role: 'user', text: 'Your previous output was truncated by max_tokens. Continue briefly from where you left off.' })
-      } else if (isOpenAIShaped(config.provider)) {
+      } else if (isOpenAIShaped(activeConfig.provider)) {
         state.openaiMessages.push({ role: 'user', content: 'Your previous output was truncated. Continue briefly from where you left off.' } as never)
         turns.push({ role: 'user', text: 'Your previous output was truncated. Continue briefly from where you left off.' })
-      } else if (config.provider === 'gemini') {
+      } else if (activeConfig.provider === 'gemini') {
         state.geminiContents.push({ role: 'user', parts: [{ text: 'Your previous output was truncated. Continue briefly from where you left off.' }] })
         turns.push({ role: 'user', text: 'Your previous output was truncated. Continue briefly from where you left off.' })
       } else {
@@ -685,11 +985,11 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
     if (model.calls.length === 0) {
       transcript.push('agent: model returned nothing runnable — stopping')
       persist(step, true)
-      return { stdout: `${transcript.join('\n')}\n`, stderr: '', exitCode: 0 }
+      return formatResult(0)
     }
 
     // record the assistant turn, then execute each tool call
-    recordAssistantMessage(state, config.provider, model.text, model.calls)
+    recordAssistantMessage(state, activeConfig.provider, model.text, model.calls)
     turns.push({
       role: 'assistant',
       text: model.text,
@@ -706,11 +1006,12 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
       if (!PARALLEL_SAFE_TOOLS.has(call.name)) return false
       const approval = approvalFor(entries, call.name)
       // Interactive per-call approvals serialize so prompts never collide
-      if (approval === 'ask' && config.permission === 'ask' && opts.approve !== undefined) return false
+      if (approval === 'ask' && activeConfig.permission === 'ask' && opts.approve !== undefined) return false
       return true
     }
 
     const recordCompletedCall = (call: ToolCall, result: ToolResult) => {
+      toolCallsCount++
       // redact BEFORE truncating: a secret split across the cut must not
       // survive in either half (P2), and raw results never re-enter context (P0-3)
       const safeContent = redactSecrets(result.content)
@@ -726,9 +1027,24 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
     let ci = 0
     while (ci < model.calls.length) {
       if (opts.signal?.aborted) {
+        for (let rem = ci; rem < model.calls.length; rem++) {
+          const pending = model.calls[rem]
+          const aborted: ToolResult = {
+            id: pending.id,
+            content: 'interrupted by user before execution',
+            isError: true,
+          }
+          toolResults.push(aborted)
+          metaOutputs.push({ type: 'function_call_output', call_id: pending.id, output: aborted.content })
+        }
+        turns.push({
+          role: 'tool',
+          text: toolResults.map((result) => result.content).join('\n'),
+          toolResults: toolResults.map((result) => ({ id: result.id, content: result.content, isError: result.isError })),
+        })
         transcript.push('agent: stopped by user')
         persist(step, true)
-        return { stdout: `${transcript.join('\n')}\n`, stderr: '', exitCode: 0 }
+        return formatResult(0, '', 'stopped by user')
       }
       if (canRunParallel(model.calls[ci])) {
         const batch: ToolCall[] = []
@@ -739,7 +1055,7 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
           const summary = toolSummary(call)
           const approval = approvalFor(entries, call.name)
           if (approval === 'ask') {
-            transcript.push(redactSecrets(`❓ approval: ${call.name} ${summary} — auto-approved (${config.permission === 'full' ? 'full permission' : 'non-interactive run'})`))
+            transcript.push(redactSecrets(`❓ approval: ${call.name} ${summary} — auto-approved (${activeConfig.permission === 'full' ? 'full permission' : 'non-interactive run'})`))
           }
           transcript.push(redactSecrets(`⏺ ${call.name} ${summary}`))
           opts.onProgress?.(redactSecrets(`⏺ ${call.name} ${summary}`))
@@ -756,7 +1072,7 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
       const call = model.calls[ci++]
       const summary = toolSummary(call)
       const approval = approvalFor(entries, call.name)
-      if (approval === 'ask' && config.permission === 'ask' && opts.approve !== undefined) {
+      if (approval === 'ask' && activeConfig.permission === 'ask' && opts.approve !== undefined) {
         const allowed = await withApprovalTimeout(opts.approve, call, opts.approveTimeoutMs ?? 300_000)
         transcript.push(redactSecrets(`❓ approval: ${call.name} ${summary} — ${allowed ? 'approved' : 'DENIED by user'}`))
         if (!allowed) {
@@ -766,7 +1082,7 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
           continue
         }
       } else if (approval === 'ask') {
-        transcript.push(redactSecrets(`❓ approval: ${call.name} ${summary} — auto-approved (${config.permission === 'full' ? 'full permission' : 'non-interactive run'})`))
+        transcript.push(redactSecrets(`❓ approval: ${call.name} ${summary} — auto-approved (${activeConfig.permission === 'full' ? 'full permission' : 'non-interactive run'})`))
       }
       transcript.push(redactSecrets(`⏺ ${call.name} ${summary}`))
       opts.onProgress?.(redactSecrets(`⏺ ${call.name} ${summary}`))
@@ -775,7 +1091,7 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
     }
     turns.push({ role: 'tool', text: toolResults.map((result) => result.content).join('\n'), toolResults: toolResults.map((result) => ({ id: result.id, content: result.content, isError: result.isError })) })
 
-    if (config.provider === 'anthropic') {
+    if (activeConfig.provider === 'anthropic') {
       state.anthropicMessages.push({
         role: 'user',
         content: toolResults.map((result) => ({
@@ -785,11 +1101,11 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
           is_error: result.isError ?? false,
         })),
       })
-    } else if (isOpenAIShaped(config.provider)) {
+    } else if (isOpenAIShaped(activeConfig.provider)) {
       for (const result of toolResults) {
         state.openaiMessages.push({ role: 'tool', content: result.content, tool_call_id: result.id } as never)
       }
-    } else if (config.provider === 'gemini') {
+    } else if (activeConfig.provider === 'gemini') {
       state.geminiContents.push({
         role: 'user',
         parts: toolResults.map((result, idx) => ({
@@ -804,7 +1120,7 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
     }
     // live-state caps: provider logs stay bounded and pair-safe (P1-4),
     // session turns/transcript stay bounded between persists
-    capLiveState(state)
+    if (capLiveState(state)) readToolCache.clear()
     if (turns.length > 60) turns = truncateTurns(turns)
     if (transcript.length > 300) transcript = transcript.slice(-300)
     // persist every step (flagged live): a closed or crashed tab can
@@ -815,9 +1131,10 @@ export async function runAgent(vfs: Vfs, args: string[], opts: RunAgentOpts): Pr
 
   transcript.push(`agent: reached the ${maxSteps}-step limit — continue with \`cell agent --resume ${id} "keep going"\``)
   persist(maxSteps, true)
+  await hooks?.sessionEnd?.({ sessionId: id, exitCode: 2, steps: maxSteps, toolCalls: toolCallsCount, compactions: compactionsCount })
   // unfinished work is not success: non-zero so SSE done events, usage
   // rows, job retries, and shells all record it as incomplete
-  return { stdout: `${transcript.join('\n')}\n`, stderr: '', exitCode: 2 }
+  return formatResult(2, '', `reached the ${maxSteps}-step limit`)
 }
 
 /** Race an approval against its timeout; timeout resolves false. */
@@ -841,83 +1158,7 @@ async function withApprovalTimeout(
   }
 }
 
-/** Rough context size in chars (~4 chars/token) across provider state. */
-export const COMPACT_AT_CHARS = 200_000
-
-function contextSize(state: ProviderState, turns: SessionTurn[], provider: ProviderKind): number {
-  // one source per provider: the message log for anthropic/openai-shaped
-  // (turns are derived FROM it — summing both double-counts), the turn
-  // list for meta (which chains server-side and keeps no local log)
-  try {
-    if (provider === 'anthropic') return JSON.stringify(state.anthropicMessages).length
-    if (provider === 'openai' || provider === 'compat') return JSON.stringify(state.openaiMessages).length
-    if (provider === 'gemini') return JSON.stringify(state.geminiContents).length
-    return turns.reduce((sum, turn) => sum + turn.text.length, 0)
-  } catch {
-    return 0
-  }
-}
-
-/** Ask the model (no tools) to compress the conversation so far. */
-async function summarizeTurns(config: AgentConfig, turns: SessionTurn[], _entries: ToolInfo[]): Promise<string | null> {
-  const flat = turns.map((turn) => {
-    const calls = (turn.toolCalls ?? []).map((call) => `${call.name} ${JSON.stringify(call.input).slice(0, 300)}`).join('; ')
-    return `${turn.role}: ${turn.text.slice(0, 3000)}${calls ? ` [calls: ${calls}]` : ''}`
-  }).join('\n').slice(0, 120_000)
-  const prompt = `Summarize this coding-agent session for a fresh agent continuing the work. Preserve: the task, decisions made, files created/changed (paths), commands that mattered, current state, and next steps. Be concise, plain facts only.\n\n${flat}`
-  const fresh = newProviderState(prompt)
-  const result = await callModel(config, fresh, [], 'You summarize agent sessions.', undefined, undefined)
-  if ('error' in result || result.text.trim() === '') return null
-  return `[summary of earlier work]\n${result.text.trim()}`
-}
-
-/** Free stage-1 compaction: trim oversized (> 4KB) tool results from older
- * turns (> 6 messages back) into compact head+tail receipts before spending an
- * LLM summarization call. */
-function pruneOldToolOutputs(state: ProviderState, provider: ProviderKind): void {
-  const MAX_OLD = 4000
-  const shrink = (s: string) =>
-    s.length <= MAX_OLD ? s : `${s.slice(0, 400)}\n… [older tool output pruned: ${s.length - 600} chars]\n${s.slice(-200)}`
-
-  if (provider === 'anthropic' && state.anthropicMessages.length > 8) {
-    const cutoff = state.anthropicMessages.length - 6
-    for (let i = 0; i < cutoff; i++) {
-      const msg = state.anthropicMessages[i]
-      if (msg.role === 'user' && Array.isArray(msg.content)) {
-        for (const block of msg.content as Array<{ type?: string; content?: unknown }>) {
-          if (block.type === 'tool_result' && typeof block.content === 'string' && block.content.length > MAX_OLD) {
-            block.content = shrink(block.content)
-          }
-        }
-      }
-    }
-  } else if (isOpenAIShaped(provider) && state.openaiMessages.length > 8) {
-    const cutoff = state.openaiMessages.length - 6
-    for (let i = 0; i < cutoff; i++) {
-      const msg = state.openaiMessages[i]
-      if (msg.role === 'tool' && typeof msg.content === 'string' && msg.content.length > MAX_OLD) {
-        msg.content = shrink(msg.content)
-      }
-    }
-  }
-}
-
-/** Replace live provider state with the summary + preserved recent turns. */
-function applyCompaction(state: ProviderState, provider: ProviderKind, summary: string, recent: SessionTurn[] = []): void {
-  state.anthropicMessages = [{ role: 'user', content: summary }]
-  state.openaiMessages = [{ role: 'user', content: summary }]
-  state.geminiContents = [{ role: 'user', parts: [{ text: summary }] }]
-  state.metaResponseId = null
-  state.metaPendingUser = null
-  state.metaPendingOutputs = null
-  state.metaFirstInput = { role: 'user', content: [{ type: 'input_text', text: summary }] }
-  if (recent.length > 0 && provider !== 'meta') {
-    // Re-attach preserved recent tail cleanly starting on a non-orphan boundary
-    let start = 0
-    while (start < recent.length && recent[start].role === 'tool') start++
-    rebuildState(state, provider, recent.slice(start), null)
-  }
-}
+export { COMPACT_AT_CHARS }
 
 function pushUserTurn(state: ProviderState, provider: ProviderKind, text: string): void {
   if (provider === 'anthropic') state.anthropicMessages.push({ role: 'user', content: text })
@@ -989,12 +1230,18 @@ function rebuildState(state: ProviderState, provider: ProviderKind, turns: Sessi
     state.metaFirstInput = null
     return
   }
+  let lastCallNamesById = new Map<string, string>()
+  let lastCallNamesOrdered: string[] = []
   for (const turn of turns) {
     if (turn.role === 'user') {
       pushUserTurn(state, provider, turn.text)
     } else if (turn.role === 'assistant' && turn.toolCalls && turn.toolCalls.length > 0) {
+      lastCallNamesById = new Map(turn.toolCalls.map((call) => [call.id, call.name]))
+      lastCallNamesOrdered = turn.toolCalls.map((call) => call.name)
       recordAssistantMessage(state, provider, turn.text, turn.toolCalls.map((call) => ({ id: call.id, name: call.name, input: call.input })))
     } else if (turn.role === 'assistant') {
+      lastCallNamesById = new Map()
+      lastCallNamesOrdered = []
       recordAssistantMessage(state, provider, turn.text, [])
     } else if (turn.role === 'tool' && turn.toolResults) {
       if (provider === 'anthropic') {
@@ -1010,9 +1257,9 @@ function rebuildState(state: ProviderState, provider: ProviderKind, turns: Sessi
       } else if (provider === 'gemini') {
         state.geminiContents.push({
           role: 'user',
-          parts: turn.toolResults.map((result) => ({
+          parts: turn.toolResults.map((result, idx) => ({
             functionResponse: {
-              name: 'tool',
+              name: lastCallNamesById.get(result.id) ?? lastCallNamesOrdered[idx] ?? 'tool',
               response: { output: result.content, isError: result.isError ?? false },
             },
           })),

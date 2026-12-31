@@ -1,6 +1,7 @@
 import type { Vfs } from '../../vfs/types'
 import { checkEgressUrl, type EgressPolicy } from '../../vfs/policy'
 import { redactSecrets } from './agent-redact'
+import { readBoundedBytes, safeFollowFetch } from './net-fetch'
 
 /**
  * Pure-V8 MCP (Model Context Protocol) Streamable HTTP / JSON-RPC 2.0 client.
@@ -30,14 +31,34 @@ export interface McpToolDef {
   inputSchema?: Record<string, unknown>
 }
 
+const MAX_MCP_RESPONSE_BYTES = 4 * 1024 * 1024
+const mcpDecoder = new TextDecoder('utf-8', { fatal: false })
+
 interface McpSessionState {
   sessionId: string | null
   initialized: boolean
+  initPromise: Promise<void> | null
   tools: McpToolDef[] | null
 }
 
 const sessions = new Map<string, McpSessionState>()
 let rpcId = 1
+
+function headersFingerprint(headers?: Record<string, string>): string {
+  if (!headers) return ''
+  const canonical = Object.keys(headers)
+    .sort()
+    .map((k) => `${k.toLowerCase()}=${headers[k]}`)
+    .join('\n')
+  let h1 = 0x811c9dc5
+  let h2 = 0x01000193
+  for (let i = 0; i < canonical.length; i++) {
+    const c = canonical.charCodeAt(i)
+    h1 = Math.imul(h1 ^ c, 0x01000193)
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b)
+  }
+  return `${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}`
+}
 
 export function loadMcpConfig(vfs: Vfs): { servers: Record<string, McpServerConfig>; error?: string } {
   const raw = vfs.read(MCP_CONFIG_PATH)
@@ -66,7 +87,8 @@ export function loadMcpConfig(vfs: Vfs): { servers: Record<string, McpServerConf
 
 async function parseJsonRpcResponse(response: Response): Promise<{ result?: unknown; error?: { code?: number; message?: string } }> {
   const ct = (response.headers.get('content-type') ?? '').toLowerCase()
-  const text = await response.text()
+  const { bytes } = await readBoundedBytes(response, MAX_MCP_RESPONSE_BYTES)
+  const text = mcpDecoder.decode(bytes)
   if (ct.includes('text/event-stream')) {
     // Parse SSE data frames and return the last JSON-RPC message with result/error
     let lastPayload: { result?: unknown; error?: { code?: number; message?: string } } | null = null
@@ -103,14 +125,18 @@ async function mcpRpc(
     throw new Error(`mcp '${serverName}': ${checked.reason}`)
   }
 
-  const key = `${serverName}@${cfg.url}`
+  const key = `${serverName}@${cfg.url}#${headersFingerprint(cfg.headers)}`
   let st = sessions.get(key)
   if (!st) {
-    st = { sessionId: null, initialized: false, tools: null }
+    st = { sessionId: null, initialized: false, initPromise: null, tools: null }
     sessions.set(key, st)
   }
 
-  const doPost = async (rpcMethod: string, rpcParams: Record<string, unknown>, isNotification = false) => {
+  const doPost = async (
+    rpcMethod: string,
+    rpcParams: Record<string, unknown>,
+    isNotification = false,
+  ): Promise<{ ok: true; value: unknown } | { ok: false; status: number; message: string }> => {
     const headers: Record<string, string> = {
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
@@ -123,37 +149,69 @@ async function mcpRpc(
       : { jsonrpc: '2.0', id: rpcId++, method: rpcMethod, params: rpcParams }
 
     const timeoutMs = Math.max(2000, Math.min(60_000, cfg.timeoutMs ?? 20_000))
-    const response = await fetch(checked.url.toString(), {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
-    })
+    const followed = await safeFollowFetch(
+      checked.url.toString(),
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      },
+      effectivePolicy,
+    )
+    if (!followed.ok) {
+      throw new Error(`mcp '${serverName}': ${followed.reason}`)
+    }
+    const response = followed.response
     const sid = response.headers.get('mcp-session-id')
     if (sid) st!.sessionId = sid
     if (!response.ok) {
       const errText = redactSecrets((await response.text().catch(() => '')).slice(0, 300))
-      throw new Error(`mcp '${serverName}' HTTP ${response.status}: ${errText}`)
+      return { ok: false, status: response.status, message: `mcp '${serverName}' HTTP ${response.status}: ${errText}` }
     }
-    if (isNotification || response.status === 202 || response.status === 204) return null
+    if (isNotification || response.status === 202 || response.status === 204) return { ok: true, value: null }
     const parsed = await parseJsonRpcResponse(response)
     if (parsed.error) {
       throw new Error(`mcp '${serverName}' error ${parsed.error.code ?? ''}: ${parsed.error.message ?? 'unknown error'}`)
     }
-    return parsed.result
+    return { ok: true, value: parsed.result }
   }
 
-  if (!st.initialized && method !== 'initialize') {
-    await doPost('initialize', {
-      protocolVersion: '2025-03-26',
-      capabilities: {},
-      clientInfo: { name: 'scell', version: '0.1.0' },
-    })
-    st.initialized = true
-    await doPost('notifications/initialized', {}, true).catch(() => {})
+  const ensureInitialized = async () => {
+    if (st!.initialized) return
+    if (st!.initPromise === null) {
+      st!.initPromise = (async () => {
+        const initRes = await doPost('initialize', {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'scell', version: '0.1.0' },
+        })
+        if (!initRes.ok) throw new Error(initRes.message)
+        st!.initialized = true
+        await doPost('notifications/initialized', {}, true).catch(() => {})
+      })().finally(() => {
+        st!.initPromise = null
+      })
+    }
+    await st!.initPromise
   }
 
-  return doPost(method, params)
+  if (method !== 'initialize') {
+    await ensureInitialized()
+  }
+
+  const first = await doPost(method, params)
+  if (first.ok) return first.value
+
+  if (method !== 'initialize' && st.sessionId && (first.status === 404 || first.status === 400)) {
+    st.initialized = false
+    st.sessionId = null
+    await ensureInitialized()
+    const retry = await doPost(method, params)
+    if (retry.ok) return retry.value
+    throw new Error(retry.message)
+  }
+  throw new Error(first.message)
 }
 
 export async function listMcpTools(

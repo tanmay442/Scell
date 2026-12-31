@@ -152,4 +152,122 @@ describe('pure-V8 single-isolate fetch server', () => {
     })
     expect(matchApiRoute(vfs, '/app', '/api/missing')).toBeNull()
   })
+
+  it('rejects invalid threadId and malformed JSON with 400 and exposes memoryStats/compactMemory under vfsQuota', async () => {
+    const srv = createIsolateServer({ vfsQuota: { maxBytes: 1024 * 1024, maxFiles: 100 } })
+
+    const badJsonShell = await srv.fetch(
+      new Request('https://isolate.local/shell/exec', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{not-json',
+      }),
+    )
+    expect(badJsonShell.status).toBe(400)
+
+    const badJsonAgent = await srv.fetch(
+      new Request('https://isolate.local/agent/run', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{not-json',
+      }),
+    )
+    expect(badJsonAgent.status).toBe(400)
+
+    const badThread = await srv.fetch(
+      new Request('https://isolate.local/agent/run', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt: 'hi', threadId: '../..' }),
+      }),
+    )
+    expect(badThread.status).toBe(400)
+
+    const health = (await (await srv.fetch(new Request('https://isolate.local/health'))).json()) as { memory?: { fileCount: number } }
+    expect(typeof health.memory?.fileCount).toBe('number')
+
+    const compact = await srv.fetch(new Request('https://isolate.local/vfs/compact', { method: 'POST' }))
+    expect(compact.status).toBe(200)
+    const compactJson = (await compact.json()) as { ok: boolean; memory?: { fileCount: number } }
+    expect(compactJson.ok).toBe(true)
+    expect(typeof compactJson.memory?.fileCount).toBe('number')
+  })
+
+  it('serves authenticated read-only /sessions, /sessions/:id, /tools, /skills, and /memory endpoints', async () => {
+    const srv = createIsolateServer({
+      bearerToken: 'tok',
+      initialFiles: {
+        '/home/user/.cell/sessions/s1.json': JSON.stringify({
+          id: 's1',
+          title: 'Inspect repo sk-ant-secret1234567890abcdef',
+          startedAt: '2026-12-31T00:00:00Z',
+          provider: 'anthropic',
+          model: 'claude-sonnet-4-5',
+          prompt: 'map repo',
+          steps: 2,
+          usage: { inputTokens: 100, outputTokens: 25, cacheReadTokens: 0, cacheWriteTokens: 0, toolCalls: 1, compactions: 0, elapsedMs: 900 },
+          transcript: [],
+          turns: [{ role: 'user', text: 'map repo' }, { role: 'assistant', text: 'done' }],
+        }),
+        '/home/user/.cell/plans/s1.json': JSON.stringify({
+          goal: 'map repo',
+          updatedAt: '2026-12-31T00:00:00Z',
+          steps: [{ title: 'scan files', status: 'done' }],
+        }),
+        '/home/user/.cell/memory.json': JSON.stringify({
+          facts: [{ id: 'm1', text: 'Uses pnpm sk-ant-secret1234567890abcdef', category: 'preference', addedAt: '2026-12-31T00:00:00Z' }],
+        }),
+        '/home/user/.cell/profile.json': JSON.stringify({ role: 'Engineer' }),
+      },
+    })
+
+    for (const path of ['/sessions', '/sessions/s1', '/tools', '/skills', '/memory']) {
+      const unauth = await srv.fetch(new Request(`https://isolate.local${path}`))
+      expect(unauth.status).toBe(401)
+    }
+
+    const headers = { Authorization: 'Bearer tok' }
+
+    const listJson = (await (await srv.fetch(new Request('https://isolate.local/sessions', { headers }))).json()) as {
+      sessions: Array<{ id: string; title: string; usage?: { inputTokens: number } }>
+    }
+    expect(listJson.sessions[0].id).toBe('s1')
+    expect(listJson.sessions[0].title).not.toContain('sk-ant-secret1234567890abcdef')
+    expect(listJson.sessions[0].usage?.inputTokens).toBe(100)
+
+    const detailJson = (await (await srv.fetch(new Request('https://isolate.local/sessions/s1', { headers }))).json()) as {
+      id: string
+      transcript: string
+      usage: { outputTokens: number }
+      plan: { goal: string }
+    }
+    expect(detailJson.id).toBe('s1')
+    expect(detailJson.transcript).toContain('map repo')
+    expect(detailJson.usage.outputTokens).toBe(25)
+    expect(detailJson.plan.goal).toBe('map repo')
+
+    expect((await srv.fetch(new Request('https://isolate.local/sessions/missing', { headers }))).status).toBe(404)
+    expect((await srv.fetch(new Request('https://isolate.local/sessions/%E0%A4%A', { headers }))).status).toBe(400)
+
+    const toolsJson = (await (await srv.fetch(new Request('https://isolate.local/tools', { headers }))).json()) as {
+      tools: Array<{ name: string }>
+      presets: Record<string, string[]>
+      groups: Record<string, string[]>
+    }
+    expect(toolsJson.tools.some((t) => t.name === 'outline')).toBe(true)
+    expect(toolsJson.presets.readonly).toContain('files_readonly')
+    expect(toolsJson.groups.history).toContain('history_read')
+
+    const skillsJson = (await (await srv.fetch(new Request('https://isolate.local/skills', { headers }))).json()) as {
+      skills: Array<{ name: string }>
+    }
+    expect(skillsJson.skills.some((s) => s.name === 'bot')).toBe(true)
+
+    const memJson = (await (await srv.fetch(new Request('https://isolate.local/memory', { headers }))).json()) as {
+      facts: Array<{ text: string }>
+      profile: { role: string }
+    }
+    expect(memJson.facts[0].text).not.toContain('sk-ant-secret1234567890abcdef')
+    expect(memJson.profile.role).toBe('Engineer')
+  })
 })

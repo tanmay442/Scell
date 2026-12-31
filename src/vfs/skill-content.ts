@@ -153,8 +153,8 @@ Standard Python scientific stack is preinstalled: \`numpy\`, \`pandas\`, \`scipy
 Fix type errors without guessing:
 
 1. Reproduce: run \`tsc --noEmit\` in the project and read the errors.
-2. \`read\` each flagged file around the reported line — fix the cause, not the message.
-3. Prefer small \`edit\` or \`multi_edit\` replacements over rewrites; keep tsconfig strictness as-is.
+2. Use \`outline\` or \`repo_map\` to orient quickly, then \`read\` each flagged file around the reported line — fix the cause, not the message.
+3. Prefer small \`edit\`, \`multi_edit\`, or atomic V4A \`patch\` replacements over rewrites; use \`diff_files\` when comparing versions; keep tsconfig strictness as-is.
 4. Re-run \`tsc --noEmit\` until clean, then run the unit tests (\`node --test\` or \`npm test\`).`,
   },
   {
@@ -166,19 +166,25 @@ You are a continuous, self-improving assistant across sessions:
 
 ## Remember across sessions
 
-- \`history_search\` answers "what did we decide", "find that error again", "have we done this before". Search before redoing work.
-- \`memory_save\` / \`memory_search\` / \`memory_update\` / \`memory_delete\` manage lasting user-stated facts and preferences.
-- \`profile_update\` maintains a concise model of the user's preferences, stack, and communication style.
+- \`history_search\` answers "what did we decide", "find that error again", "have we done this before"; follow up with \`history_read\` for a concise transcript summary instead of raw JSON.
+- \`memory_save\` / \`memory_search\` / \`memory_update\` / \`memory_delete\` manage lasting user-stated facts and preferences (mirrored to \`~/.cell/MEMORY.md\`).
+- \`profile_update\` maintains a concise model of the user's preferences, stack, and communication style (mirrored to \`~/.cell/USER.md\`).
+
+## Code navigation & atomic edits
+
+- \`repo_map\`, \`outline\`, and \`diff_files\` explore unfamiliar code cheaply without reading full files.
+- \`patch\` applies atomic V4A multi-file changes or fuzzy single-file replacements.
 
 ## Procedural skills (closed-loop learning)
 
-- When you solve a complex, repeatable multi-step workflow or discover a non-obvious recipe, save or refine a reusable skill with \`skill_save\` so future runs execute it cleanly on the first try.
+- When you solve a complex, repeatable multi-step workflow or discover a non-obvious recipe, save or refine a reusable skill with \`skill_manage\` (create/patch/write_file/list_files/read_file/remove_file/delete) or \`skill_save\`, or run \`/learn\`.
 - Use \`skill_search\` / \`skill_list\` to find existing skills and \`load_skill\` to read them on demand.
 
-## Delegate & plan
+## Delegate, jobs & plan
 
-- Use \`plan_write\` / \`plan_read\` on complex multi-step tasks to track progress cleanly.
-- Use \`delegate\` to run independent research or sub-tasks in parallel with fresh context windows.
+- Use \`plan_write\` / \`plan_read\` on complex multi-step tasks to track progress across context compaction.
+- Use \`delegate\` or parallel \`delegate_batch\` to run independent research or sub-tasks in fresh context windows.
+- Use \`job_start\`, \`job_poll\` (supports \`waitMs\` long-polling), \`job_list\`, and \`job_kill\` for long background commands.
 
 ## Follow-ups & schedules
 

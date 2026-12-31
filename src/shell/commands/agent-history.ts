@@ -330,3 +330,61 @@ export function exportSessionTrajectory(
   }
   return { ok: true, content: `${JSON.stringify(payload, null, 2)}\n`, turns: conversations.length }
 }
+
+/**
+ * Compact, secret-redacted human-readable session transcript so agents can
+ * inspect a prior session's work without pulling raw ShareGPT JSON.
+ */
+export function readSessionTranscript(
+  vfs: Vfs,
+  sessionId: string,
+  tailTurns = 24,
+): { ok: true; content: string; totalTurns: number; shownTurns: number } | { error: string } {
+  const loaded = loadSession(vfs, sessionId)
+  if ('error' in loaded) return { error: loaded.error }
+  const { session } = loaded
+  const limit = Math.max(2, Math.min(80, Math.floor(tailTurns || 24)))
+  const totalTurns = session.turns.length
+  const slice = totalTurns > limit ? session.turns.slice(totalTurns - limit) : session.turns
+
+  const header: string[] = [
+    `# Session ${session.id}${session.title ? ` — ${redactSecrets(session.title)}` : ''}`,
+    `model: ${session.provider}/${session.model} | started: ${session.startedAt} | steps: ${session.steps}`,
+  ]
+  if (session.usage) {
+    const u = session.usage
+    header.push(
+      `usage: ${u.inputTokens} in / ${u.outputTokens} out${u.cacheReadTokens > 0 ? ` (${u.cacheReadTokens} cache read)` : ''} | ${u.toolCalls} tool calls | ${u.compactions} compactions | ${Math.round(u.elapsedMs / 1000)}s`,
+    )
+  }
+  header.push(`goal: ${redactSecrets(session.prompt.slice(0, 400))}`)
+  if (totalTurns > slice.length) {
+    header.push(`(showing last ${slice.length} of ${totalTurns} turns)`)
+  }
+  header.push('')
+
+  const lines: string[] = [...header]
+  for (const turn of slice) {
+    if (turn.role === 'user') {
+      lines.push(`[user] ${redactSecrets(turn.text.slice(0, 600))}`)
+    } else if (turn.role === 'assistant') {
+      if (turn.text.trim() !== '') lines.push(`[assistant] ${redactSecrets(turn.text.trim().slice(0, 1000))}`)
+      for (const c of turn.toolCalls ?? []) {
+        const argPreview =
+          typeof c.input.path === 'string'
+            ? c.input.path
+            : typeof c.input.command === 'string'
+              ? c.input.command.slice(0, 120)
+              : JSON.stringify(c.input).slice(0, 120)
+        lines.push(`  → ${c.name}(${redactSecrets(argPreview)})`)
+      }
+    } else if (turn.role === 'tool') {
+      for (const r of turn.toolResults ?? []) {
+        const tag = r.isError ? 'err' : 'ok'
+        const body = redactSecrets(r.content.replace(/\s+/g, ' ').trim()).slice(0, 240)
+        lines.push(`  ← [${tag}] ${body}`)
+      }
+    }
+  }
+  return { ok: true, content: lines.join('\n'), totalTurns, shownTurns: slice.length }
+}

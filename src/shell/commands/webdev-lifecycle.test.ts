@@ -93,5 +93,58 @@ describe('Full TypeScript web application lifecycle inside pure V8 isolate', () 
     expect(health.ok).toBe(true)
     expect(health.runtime).toBe('pure-v8-isolate')
     expect(health.memory.fileCount).toBeGreaterThan(5)
+
+    // 8. Verify vitest matchers (toMatchObject, toHaveProperty, toHaveBeenCalledWith), Date deepEq, and nested beforeEach
+    vfs.write(
+      '/home/user/myapp/src/matchers.test.ts',
+      [
+        "import { describe, it, expect, beforeEach, vi } from 'vitest'",
+        "describe('outer', () => {",
+        '  let order: string[] = []',
+        "  beforeEach(() => { order = ['outer'] })",
+        "  describe('inner', () => {",
+        "    beforeEach(() => { order.push('inner') })",
+        "    it('runs matchers, Date equality, and nested hooks', () => {",
+        "      expect(order).toEqual(['outer', 'inner'])",
+        "      expect({ a: 1, b: { c: 2 } }).toMatchObject({ b: { c: 2 } })",
+        "      expect({ a: { b: 42 } }).toHaveProperty('a.b', 42)",
+        '      const spy = vi.fn()',
+        "      spy('hi', { n: 1 })",
+        "      expect(spy).toHaveBeenCalledWith('hi', { n: 1 })",
+        '      expect(new Date(0)).not.toEqual(new Date(1000))',
+        '      expect(new Date(500)).toEqual(new Date(500))',
+        '    })',
+        '  })',
+        '})',
+      ].join('\n'),
+    )
+    const matcherTest = await shell.exec('vitest run matchers', '/home/user/myapp')
+    expect(matcherTest.exitCode, matcherTest.stderr).toBe(0)
+    expect(matcherTest.stdout).toContain('runs matchers, Date equality, and nested hooks')
+
+    // 9. Verify vite build handles reversed script attribute order (src before type="module")
+    vfs.write(
+      '/home/user/myapp/index.html',
+      '<!doctype html><html><head></head><body><div id="app"></div><script src="/src/main.ts" type="module"></script></body></html>',
+    )
+    const reversedBuild = await shell.exec('vite build', '/home/user/myapp')
+    expect(reversedBuild.exitCode, reversedBuild.stderr).toBe(0)
+    expect(vfs.read('/home/user/myapp/dist/index.html') ?? '').toMatch(/src="\/assets\/index-[0-9a-f]+\.js"/)
+
+    // 10. Verify multi-chunk binary /api response concatenation and malformed %ZZ query handling
+    vfs.write(
+      '/home/user/myapp/api/bin.ts',
+      [
+        'export default function handler(_req: unknown, res: any) {',
+        "  res.setHeader('content-type', 'application/octet-stream')",
+        '  res.write(new Uint8Array([1, 2]))',
+        '  res.write(new Uint8Array([3, 4]))',
+        '  res.end(new Uint8Array([5]))',
+        '}',
+      ].join('\n'),
+    )
+    const binRes = await server.fetch(new Request('https://isolate.local/api/bin?bad=%ZZ'))
+    expect(binRes.status).toBe(200)
+    expect([...new Uint8Array(await binRes.arrayBuffer())]).toEqual([1, 2, 3, 4, 5])
   }, 60_000)
 })

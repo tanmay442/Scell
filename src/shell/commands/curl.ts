@@ -2,7 +2,9 @@ import type { Vfs } from '../../vfs/types'
 import { vfsPath } from '../../vfs/types'
 import { checkEgressUrl, type EgressPolicy } from '../../vfs/policy'
 import type { CommandResult } from './npm'
-import { isolateFetch } from './net-fetch'
+import { isolateFetch, readBoundedBytes, safeFollowFetch } from './net-fetch'
+
+const CURL_MAX_BYTES = 50 * 1024 * 1024
 
 /**
  * `curl` — full-featured HTTP(S) client built on isolateFetch: methods,
@@ -197,16 +199,21 @@ export async function curlCommand(vfs: Vfs, args: string[], opts: { cwd: string;
   }
   let response: Response
   try {
-    response = await isolateFetch(
-      url,
-      {
-        method: options.method,
-        headers: options.headers,
-        body: options.data === undefined || options.headOnly ? undefined : options.data,
-        signal: AbortSignal.timeout(options.maxTime * 1000),
-      },
-      opts.egressPolicy,
-    )
+    const reqInit: RequestInit = {
+      method: options.method,
+      headers: options.headers,
+      body: options.data === undefined || options.headOnly ? undefined : options.data,
+      signal: AbortSignal.timeout(options.maxTime * 1000),
+    }
+    if (opts.egressPolicy !== undefined) {
+      const followed = await safeFollowFetch(url, reqInit, opts.egressPolicy)
+      if (!followed.ok) {
+        return { stdout: '', stderr: `curl: (7) ${followed.reason}\n`, exitCode: 7 }
+      }
+      response = followed.response
+    } else {
+      response = await isolateFetch(url, reqInit, opts.egressPolicy)
+    }
   } catch (err) {
     const reason =
       err instanceof Error && /timeout|abort/i.test(err.name)
@@ -233,7 +240,7 @@ export async function curlCommand(vfs: Vfs, args: string[], opts: { cwd: string;
     return { stdout: headText + extra, stderr: '', exitCode: 0 }
   }
 
-  const bytes = new Uint8Array(await response.arrayBuffer())
+  const { bytes } = await readBoundedBytes(response, CURL_MAX_BYTES)
   const extra = options.writeOut ? formatWriteOut(options.writeOut, response, bytes.byteLength) : ''
   if (options.output) {
     if (options.output !== '/dev/null') vfs.writeBytes(options.output, bytes)

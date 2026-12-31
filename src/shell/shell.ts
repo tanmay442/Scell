@@ -645,6 +645,10 @@ export function createShell(vfs?: Vfs, opts?: { extraBins?: Map<string, string>;
           }
           if (actuallySourceBashrc) cachedBashrcSeeded = true
           const dumpedCwd = snap.cwd !== '' ? snap.cwd : undefined
+          for (const key of Object.keys(sessionEnv)) {
+            if (ENV_BLOCKLIST.has(key) || key.startsWith('BASH_ALIAS_') || key.startsWith('__cell_') || key === '?') continue
+            if (!snap.env.has(key)) delete sessionEnv[key]
+          }
           for (const [key, value] of snap.env) {
             if (typeof value !== 'string' || ENV_BLOCKLIST.has(key)) continue
             if (key.startsWith('BASH_ALIAS_') || key.startsWith('__cell_') || key === '?') continue

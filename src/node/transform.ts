@@ -271,7 +271,7 @@ export async function transpileEsmJs(vfs: Vfs, file: string): Promise<TransformR
     if (!path.startsWith('/__emit/')) continue
     emitted[`${outDir}${path.slice('/__emit'.length)}`] = content
   }
-  const base = vfsPath.basename(file)
+  const base = vfsPath.basename(file).replace(/\.(ts|tsx|mts|cts)$/, '.js')
   const jsPath = `${outDir}/${base}`
   if (emitted[jsPath] === undefined) {
     return {

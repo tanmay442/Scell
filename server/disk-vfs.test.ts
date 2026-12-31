@@ -118,4 +118,22 @@ describe('disk-vfs', () => {
       rmSync(outside, { recursive: true, force: true })
     }
   })
+
+  it('listAllFiles and listFilesUnder skip escaping symlinks and avoid symlink loops', () => {
+    const root = tempRoot()
+    const outside = tempRoot()
+    try {
+      const outsideVfs = createDiskVfs(outside)
+      outsideVfs.write('/secret.txt', 'nope')
+      const vfs = createDiskVfs(root)
+      vfs.write('/dir/ok.txt', 'yes')
+      symlinkSync(outside, join(root, 'dir', 'escape'))
+      symlinkSync(join(root, 'dir'), join(root, 'dir', 'loop'))
+      expect(vfs.listAllFiles()).toEqual(['/dir/ok.txt'])
+      expect(vfs.listFilesUnder?.('/dir')).toEqual(['/dir/ok.txt'])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      rmSync(outside, { recursive: true, force: true })
+    }
+  })
 })

@@ -278,3 +278,90 @@ describe('createStreamGuard (activity-aware stream timeout)', () => {
     }
   })
 })
+
+describe('provider transport hardening', () => {
+  it('honors anthropic baseURL and streams CRLF SSE events', async () => {
+    const vfs = createVfs()
+    vfs.mkdir('/home/user/.cell')
+    vfs.write(
+      '/home/user/.cell/agent.json',
+      JSON.stringify({ provider: 'anthropic', model: 'claude-sonnet-4-5', apiKey: 'sk-ant-test', baseURL: 'https://proxy.local/anthropic/' }),
+    )
+    const shell = { exec: async () => ({ stdout: '', stderr: '', exitCode: 0 }) }
+    const seenUrls: string[] = []
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      seenUrls.push(String(input))
+      const sse = [
+        'event: content_block_delta',
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"crlf-"}}',
+        '',
+        'event: content_block_delta',
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}',
+        '',
+      ].join('\r\n') + '\r\n\r\n'
+      return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    }) as typeof fetch
+
+    const chunks: string[] = []
+    const res = await runAgent(vfs, ['hi'], { cwd: '/home/user', shell, onProgress: (t) => chunks.push(t) })
+    expect(res.exitCode).toBe(0)
+    expect(seenUrls[0]).toBe('https://proxy.local/anthropic/messages')
+    expect(chunks.join('')).toBe('crlf-ok')
+  })
+
+  it('aborts retry loop immediately without sleeping when signal aborts', async () => {
+    const { callModel, newProviderState } = await import('./agent-providers')
+    const controller = new AbortController()
+    let calls = 0
+    globalThis.fetch = (async () => {
+      calls++
+      controller.abort(new Error('stopped by user'))
+      throw new TypeError('network aborted')
+    }) as typeof fetch
+
+    const start = Date.now()
+    let caught: unknown = null
+    try {
+      const res = await callModel(
+        { provider: 'openai', apiKey: 'sk-test-123456', model: 'gpt-4o' },
+        newProviderState('hi'),
+        [],
+        'sys',
+        undefined,
+        undefined,
+        controller.signal,
+      )
+      expect('error' in res).toBe(true)
+    } catch (err) {
+      caught = err
+    }
+    expect(caught).toBeNull()
+    expect(calls).toBe(1)
+    expect(Date.now() - start).toBeLessThan(250)
+  })
+
+  it('redacts Gemini API key query parameter from network error messages', async () => {
+    const { callModel, newProviderState } = await import('./agent-providers')
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      throw new Error(`request failed for ${String(input)}`)
+    }) as typeof fetch
+
+    let caught: unknown = null
+    let res: Awaited<ReturnType<typeof callModel>> | null = null
+    try {
+      res = await callModel(
+        { provider: 'gemini', apiKey: 'AIzaSySecretKey99999', model: 'gemini-2.5-flash' },
+        newProviderState('hi'),
+        [],
+        'sys',
+      )
+    } catch (err) {
+      caught = err
+    }
+    expect(caught).toBeNull()
+    expect(res !== null && 'error' in res).toBe(true)
+    if (res !== null && 'error' in res) {
+      expect(res.error).not.toContain('AIzaSySecretKey99999')
+    }
+  })
+})

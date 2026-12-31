@@ -1,8 +1,9 @@
 import { platform } from '../platform'
 import { createShell } from '../shell/shell'
 import { runAgent, generateSessionTitle, COMPACT_AT_CHARS } from '../shell/commands/agent'
-import type { SessionTurn } from '../shell/commands/agent-sessions'
+import type { SessionTurn, SessionUsageStats } from '../shell/commands/agent-sessions'
 import { listSessions, loadSession, saveSession, sessionId } from '../shell/commands/agent-sessions'
+import { readPlan } from '../shell/commands/agent-schedule'
 import { loadSkills } from '../shell/commands/agent-skills'
 import { fetchProviderModels, type DiscoveredModel } from '../shell/commands/agent-models'
 import { registryEntries, type ToolCall } from '../shell/commands/agent-tools'
@@ -35,6 +36,14 @@ export interface AgentConfigForm {
   baseURL: string
   permission: string
   thinking: string
+  toolsets: string
+  contextWindow: string
+}
+
+export interface ActivePlanSummary {
+  goal: string
+  done: number
+  total: number
 }
 
 export interface SessionInfo {
@@ -78,6 +87,8 @@ interface AgentSnapshot {
   modelsLoading: boolean
   modelsError: string | null
   contextChars: number
+  lastUsage: SessionUsageStats | null
+  activePlan: ActivePlanSummary | null
   sessionId: string | null
   config: AgentConfigForm
   savedNote: string
@@ -87,7 +98,7 @@ interface AgentSnapshot {
 
 const CONFIG_PATH = '/home/user/.cell/agent.json'
 const HOME = '/home/user'
-const EMPTY_FORM: AgentConfigForm = { provider: 'compat', model: '', apiKey: '', baseURL: '', permission: 'full', thinking: 'medium' }
+const EMPTY_FORM: AgentConfigForm = { provider: 'compat', model: '', apiKey: '', baseURL: '', permission: 'full', thinking: 'medium', toolsets: 'all', contextWindow: '' }
 
 /** Each thread works in its own workspace folder. */
 export function threadWorkspace(id: string): string {
@@ -114,6 +125,8 @@ interface ThreadState {
   approvalTimer: ReturnType<typeof setTimeout> | null
   compactRequested: boolean
   contextChars: number
+  lastUsage: SessionUsageStats | null
+  activePlan: ActivePlanSummary | null
   locked: boolean
   lastDecisionAt: number
   lastDecidedSummary: string | null
@@ -135,6 +148,8 @@ function getThread(id: string): ThreadState {
       approvalTimer: null,
       compactRequested: false,
       contextChars: 0,
+      lastUsage: null,
+      activePlan: null,
       locked: false,
       lastDecisionAt: 0,
       lastDecidedSummary: null,
@@ -185,6 +200,8 @@ let snapshot: AgentSnapshot = {
   modelsLoading: false,
   modelsError: null,
   contextChars: 0,
+  lastUsage: null,
+  activePlan: null,
   sessionId: null,
   config: EMPTY_FORM,
   savedNote: '',
@@ -215,6 +232,8 @@ function publish(): void {
     pendingSummary: thread && thread.approvals.length > 0 ? thread.approvals[0].summary : null,
     pendingCount: thread?.approvals.length ?? 0,
     contextChars: thread?.contextChars ?? 0,
+    lastUsage: thread?.lastUsage ?? null,
+    activePlan: thread?.activePlan ?? null,
     sessionId: visibleThreadId,
     pendingGlobal,
     runningIds: [...threads.values()].filter((candidate) => candidate.running).map((candidate) => candidate.id),
@@ -241,16 +260,28 @@ function pushEntry(thread: ThreadState, kind: ChatEntry['kind'], text: string, n
   return entry
 }
 
-/** Mark the most recent running tool entry with its outcome. */
-function settleToolEntry(thread: ThreadState, isError: boolean): void {
+/** Mark the earliest running tool entry with its outcome (FIFO for parallel batches). */
+function settleToolEntry(thread: ThreadState, name: string, isError: boolean): void {
   const entries = [...thread.entries]
-  for (let i = entries.length - 1; i >= 0; i--) {
-    if (entries[i].kind === 'tool' && entries[i].status === 'running') {
-      entries[i] = { ...entries[i], status: isError ? 'error' : 'complete' }
-      thread.entries = entries
-      publish()
-      return
+  let targetIdx = -1
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i].kind === 'tool' && entries[i].status === 'running' && entries[i].name === name) {
+      targetIdx = i
+      break
     }
+  }
+  if (targetIdx === -1) {
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i].kind === 'tool' && entries[i].status === 'running') {
+        targetIdx = i
+        break
+      }
+    }
+  }
+  if (targetIdx !== -1) {
+    entries[targetIdx] = { ...entries[targetIdx], status: isError ? 'error' : 'complete' }
+    thread.entries = entries
+    publish()
   }
 }
 
@@ -370,11 +401,33 @@ function pushVisualEntries(thread: ThreadState, vfs: ReturnType<typeof platform>
 
 // ---- config / sessions ---------------------------------------------------------
 
+function readPlanSummary(vfs: ReturnType<typeof platform>['vfs'], id: string): ActivePlanSummary | null {
+  try {
+    const plan = readPlan(vfs, id)
+    if (!plan || plan.steps.length === 0) return null
+    const done = plan.steps.filter((s) => s.status === 'done').length
+    return { goal: plan.goal, done, total: plan.steps.length }
+  } catch {
+    return null
+  }
+}
+
 function loadConfigForm(): AgentConfigForm {
   try {
     const raw = platform().vfs.read(CONFIG_PATH)
     if (raw === null) return EMPTY_FORM
-    const parsed = JSON.parse(raw) as Partial<AgentConfigForm>
+    const parsed = JSON.parse(raw) as Partial<AgentConfigForm> & { toolsets?: string | string[]; contextWindow?: number | string }
+    const toolsets = Array.isArray(parsed.toolsets)
+      ? parsed.toolsets.join(', ')
+      : typeof parsed.toolsets === 'string' && parsed.toolsets.trim() !== ''
+        ? parsed.toolsets
+        : 'all'
+    const contextWindow =
+      typeof parsed.contextWindow === 'number' && parsed.contextWindow > 0
+        ? String(parsed.contextWindow)
+        : typeof parsed.contextWindow === 'string'
+          ? parsed.contextWindow
+          : ''
     return {
       provider: parsed.provider ?? 'compat',
       model: parsed.model ?? '',
@@ -382,6 +435,8 @@ function loadConfigForm(): AgentConfigForm {
       baseURL: parsed.baseURL ?? '',
       permission: parsed.permission ?? 'full',
       thinking: parsed.thinking ?? 'medium',
+      toolsets,
+      contextWindow,
     }
   } catch {
     return EMPTY_FORM
@@ -486,7 +541,7 @@ function seedHistoryEntries(thread: ThreadState, vfs: ReturnType<typeof platform
         if (result !== undefined) pushEntry(thread, 'result', clipLines(result.content, 12), call.name)
         // visuals produced in this session render again on revisit
         const callPath = typeof call.input.path === 'string' ? call.input.path : ''
-        if (callPath.endsWith('.html')) pushVisualIfNew(thread, vfs, resolveAgainst(workspace, callPath))
+        if (/\.(?:html|svg)$/i.test(callPath)) pushVisualIfNew(thread, vfs, resolveAgainst(workspace, callPath))
       }
     }
   }
@@ -596,6 +651,8 @@ async function hydrateLocalProviders(): Promise<void> {
             baseURL: first.baseURL,
             permission: cur.permission || 'full',
             thinking: cur.thinking || 'medium',
+            toolsets: cur.toolsets || 'all',
+            contextWindow: cur.contextWindow || '',
           }
           set({ config: next })
           agentActions.saveConfig()
@@ -696,10 +753,16 @@ export const agentActions = {
 
   saveConfig(): void {
     const form = snapshot.config
-    const data: Record<string, string> = { provider: form.provider, permission: form.permission, thinking: form.thinking }
+    const data: Record<string, unknown> = { provider: form.provider, permission: form.permission, thinking: form.thinking }
     if (form.model.trim() !== '') data.model = form.model.trim()
     if (form.apiKey.trim() !== '') data.apiKey = form.apiKey.trim()
     if (form.baseURL.trim() !== '') data.baseURL = form.baseURL.trim()
+    const ts = form.toolsets.split(',').map((s) => s.trim()).filter(Boolean)
+    if (ts.length > 0 && !(ts.length === 1 && ts[0] === 'all')) {
+      data.toolsets = ts
+    }
+    const cw = parseInt(form.contextWindow.trim(), 10)
+    if (Number.isFinite(cw) && cw > 0) data.contextWindow = cw
     platform().vfs.write(CONFIG_PATH, `${JSON.stringify(data, null, 2)}\n`)
     // the banner reads keyAvailable, not the form: refresh it now so the
     // composer stops complaining the moment the key is saved
@@ -739,7 +802,11 @@ export const agentActions = {
     if (isNew) {
       const loaded = loadSession(vfs, id)
       thread.contextChars = 'error' in loaded ? 0 : loaded.session.turns.reduce((sum, turn) => sum + turn.text.length, 0)
+      thread.lastUsage = 'error' in loaded ? null : (loaded.session.usage ?? null)
+      thread.activePlan = readPlanSummary(vfs, id)
       seedHistoryEntries(thread, vfs, id)
+    } else {
+      thread.activePlan = readPlanSummary(vfs, id)
     }
     rememberLastThread(id)
     set({ draft: readStoredDraft(id) })
@@ -966,11 +1033,15 @@ export const agentActions = {
           publish()
         },
         onToolResult: (call, toolResult) => {
-          settleToolEntry(thread, toolResult.isError === true)
+          settleToolEntry(thread, call.name, toolResult.isError === true)
           pushEntry(thread, 'result', clipLines(toolResult.content, 16), call.name)
+          if (call.name === 'plan_write' && !toolResult.isError) {
+            thread.activePlan = readPlanSummary(vfs, thread.id)
+            publish()
+          }
           // a visual appears when it is written, not after the run
           const writtenPath = typeof call.input.path === 'string' ? call.input.path : ''
-          if ((call.name === 'write' || call.name === 'edit') && writtenPath.endsWith('.html') && !toolResult.isError) {
+          if ((call.name === 'write' || call.name === 'edit') && /\.(?:html|svg)$/i.test(writtenPath) && !toolResult.isError) {
             pushVisualIfNew(thread, vfs, resolveAgainst(cwd, writtenPath))
           }
         },
@@ -1000,6 +1071,11 @@ export const agentActions = {
       cancelApprovals(thread)
       thread.abort = null
       thread.running = false
+      const finalSession = loadSession(vfs, thread.id)
+      if (!('error' in finalSession)) {
+        thread.lastUsage = finalSession.session.usage ?? null
+      }
+      thread.activePlan = readPlanSummary(vfs, thread.id)
       publish()
       pushVisualEntries(thread, vfs)
       agentActions.refresh()

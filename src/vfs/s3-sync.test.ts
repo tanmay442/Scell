@@ -153,6 +153,45 @@ describe('S3 content-addressed packed delta sync', () => {
       s3.restore()
     }
   })
+
+  it('detects same-size same-ms edits, returns error on missing pack, and avoids reusing packs across buckets', async () => {
+    clearS3PackCache()
+    const s3 = createFakeS3()
+    try {
+      const vfs = createVfs()
+      vfs.write('/home/user/app/a.txt', 'hello')
+      const first = await syncWorkspaceToS3(vfs, S3_CFG)
+      expect('error' in first).toBe(false)
+      if ('error' in first) throw new Error(first.error)
+      expect(first.changedFiles).toBe(1)
+
+      // Same length, likely same millisecond
+      vfs.write('/home/user/app/a.txt', 'world')
+      const second = await syncWorkspaceToS3(vfs, S3_CFG)
+      expect('error' in second).toBe(false)
+      if ('error' in second) throw new Error(second.error)
+      expect(second.unchanged).toBe(false)
+      expect(second.changedFiles).toBe(1)
+
+      // Switching bucket/prefix must NOT reuse packs from previous bucket
+      const otherCfg: S3Config = { ...S3_CFG, bucket: 'other-ws', prefix: 'other/' }
+      const crossBucket = await syncWorkspaceToS3(vfs, otherCfg)
+      expect('error' in crossBucket).toBe(false)
+      if ('error' in crossBucket) throw new Error(crossBucket.error)
+      expect(crossBucket.unchanged).toBe(false)
+      expect(crossBucket.reusedFiles).toBe(0)
+      expect(crossBucket.changedFiles).toBe(1)
+
+      // Missing pack returns { error } instead of throwing
+      clearS3PackCache()
+      s3.objects.delete(`${otherCfg.prefix}${crossBucket.packKey}`)
+      const fresh = createVfs()
+      const loadMissing = await loadDeltaFromS3(fresh, otherCfg, crossBucket.manifestKey!)
+      expect('error' in loadMissing).toBe(true)
+    } finally {
+      s3.restore()
+    }
+  })
 })
 
 describe('VFS memory optimization & deduplicated checkpoints', () => {

@@ -220,6 +220,117 @@ export function deleteSkill(vfs: Vfs, rawName: string): { ok: true; name: string
   return { ok: true, name }
 }
 
+function validateUserSkillRelPath(rawRel: string): string | { error: string } {
+  const clean = rawRel.trim().replace(/^\/+/, '')
+  if (!clean || clean.split('/').includes('..') || clean.includes('\\')) {
+    return { error: `skill_manage: invalid relative file path '${rawRel}'` }
+  }
+  return clean
+}
+
+export function patchSkill(
+  vfs: Vfs,
+  rawName: string,
+  oldText: string,
+  newText: string,
+): { ok: true; name: string; version: number; path: string } | { error: string } {
+  const name = rawName.trim().toLowerCase()
+  if (!SKILL_NAME_RE.test(name)) return { error: `skill_manage: invalid skill name '${rawName}'` }
+  if (SKILL_CONTENT.some((b) => b.name === name)) {
+    return { error: `skill_manage: '${name}' is a built-in skill and cannot be patched` }
+  }
+  if (!oldText) return { error: 'skill_manage: oldText must not be empty' }
+  if (SKILL_INJECTION_REFUSALS.some((re) => re.test(newText))) {
+    return { error: 'skill_manage: refusing instruction-override or secret-exfiltration phrasing' }
+  }
+  const path = `${HOME_SKILLS}/${name}/SKILL.md`
+  const cur = vfs.read(path)
+  if (cur === null) return { error: `skill_manage: no user skill '${name}' found` }
+  const parts = cur.split(oldText)
+  if (parts.length - 1 === 0) return { error: `skill_manage: oldText not found in '${name}'` }
+  if (parts.length - 1 > 1) return { error: `skill_manage: oldText matched ${parts.length - 1} times — add more context` }
+  let next = parts.join(newText)
+  if (next.length > MAX_SKILL_BYTES) return { error: `skill_manage: patched skill exceeds ${MAX_SKILL_BYTES} bytes` }
+  const verMatch = /^version:\s*(\d+)\s*$/m.exec(next)
+  const version = verMatch ? Number.parseInt(verMatch[1], 10) + 1 : 2
+  if (verMatch) next = next.replace(/^version:\s*\d+\s*$/m, `version: ${version}`)
+  const now = new Date().toISOString()
+  if (/^updatedAt:/m.test(next)) next = next.replace(/^updatedAt:.*$/m, `updatedAt: ${now}`)
+  vfs.write(path, next)
+  return { ok: true, name, version, path }
+}
+
+export function writeSkillFile(
+  vfs: Vfs,
+  rawName: string,
+  rawRel: string,
+  content: string,
+): { ok: true; path: string; bytes: number } | { error: string } {
+  const name = rawName.trim().toLowerCase()
+  if (!SKILL_NAME_RE.test(name)) return { error: `skill_manage: invalid skill name '${rawName}'` }
+  if (SKILL_CONTENT.some((b) => b.name === name)) {
+    return { error: `skill_manage: cannot add files to built-in skill '${name}'` }
+  }
+  const rel = validateUserSkillRelPath(rawRel)
+  if (typeof rel !== 'string') return rel
+  if (content.length > MAX_SKILL_BYTES) {
+    return { error: `skill_manage: file exceeds ${MAX_SKILL_BYTES} bytes` }
+  }
+  if (SKILL_INJECTION_REFUSALS.some((re) => re.test(content))) {
+    return { error: 'skill_manage: refusing instruction-override or secret-exfiltration phrasing' }
+  }
+  if (!vfs.isDir(`${HOME_SKILLS}/${name}`)) {
+    return { error: `skill_manage: skill '${name}' does not exist yet — create it first` }
+  }
+  const path = `${HOME_SKILLS}/${name}/${rel}`
+  vfs.write(path, content)
+  return { ok: true, path, bytes: content.length }
+}
+
+export function readSkillFile(
+  vfs: Vfs,
+  rawName: string,
+  rawRel = 'SKILL.md',
+): { ok: true; content: string; path: string } | { error: string } {
+  const name = rawName.trim().toLowerCase()
+  if (!SKILL_NAME_RE.test(name)) return { error: `skill_manage: invalid skill name '${rawName}'` }
+  const rel = validateUserSkillRelPath(rawRel)
+  if (typeof rel !== 'string') return rel
+  const path = `${HOME_SKILLS}/${name}/${rel}`
+  const content = vfs.read(path)
+  if (content === null) return { error: `skill_manage: no file '${rel}' in skill '${name}'` }
+  return { ok: true, content, path }
+}
+
+export function removeSkillFile(
+  vfs: Vfs,
+  rawName: string,
+  rawRel: string,
+): { ok: true; path: string } | { error: string } {
+  const name = rawName.trim().toLowerCase()
+  if (!SKILL_NAME_RE.test(name)) return { error: `skill_manage: invalid skill name '${rawName}'` }
+  if (SKILL_CONTENT.some((b) => b.name === name)) {
+    return { error: `skill_manage: cannot modify built-in skill '${name}'` }
+  }
+  const rel = validateUserSkillRelPath(rawRel)
+  if (typeof rel !== 'string') return rel
+  if (rel === 'SKILL.md') return { error: 'skill_manage: use action="delete" to remove SKILL.md' }
+  const path = `${HOME_SKILLS}/${name}/${rel}`
+  if (!vfs.isFile(path)) return { error: `skill_manage: no file '${rel}' in skill '${name}'` }
+  vfs.delete(path)
+  return { ok: true, path }
+}
+
+export function listSkillFiles(vfs: Vfs, rawName: string): { ok: true; files: string[] } | { error: string } {
+  const name = rawName.trim().toLowerCase()
+  if (!SKILL_NAME_RE.test(name)) return { error: `skill_manage: invalid skill name '${rawName}'` }
+  const root = `${HOME_SKILLS}/${name}`
+  if (!vfs.isDir(root)) return { error: `skill_manage: no user skill '${name}' found` }
+  const prefix = `${root}/`
+  const all = vfs.listFilesUnder ? vfs.listFilesUnder(root) : vfs.listAllFiles().filter((p) => p.startsWith(prefix))
+  return { ok: true, files: all.map((p) => (p.startsWith(prefix) ? p.slice(prefix.length) : p)).sort() }
+}
+
 export function readSkillUsage(vfs: Vfs): Record<string, number> {
   try {
     const raw = vfs.read(SKILL_USAGE_PATH)

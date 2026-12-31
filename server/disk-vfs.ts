@@ -205,6 +205,7 @@ export function createDiskVfs(root: string): Vfs {
     },
     listAllFiles() {
       const out: string[] = []
+      const visited = new Set<string>([baseReal])
       const walk = (dir: string, prefix: string) => {
         let entries
         try {
@@ -218,13 +219,27 @@ export function createDiskVfs(root: string): Vfs {
           const full = join(dir, entry.name)
           const vpath = `${basePrefix}/${entry.name}`
           if (entry.isDirectory()) {
+            try {
+              const dirReal = realpathSync(full)
+              if (visited.has(dirReal)) continue
+              visited.add(dirReal)
+            } catch {
+              continue
+            }
             walk(full, vpath)
           } else if (entry.isFile()) {
             out.push(vpath)
-          } else {
+          } else if (entry.isSymbolicLink()) {
             try {
-              if (statSync(full).isDirectory()) walk(full, vpath)
-              else out.push(vpath)
+              const target = realpathSync(full)
+              if (target !== baseReal && !target.startsWith(baseRealPrefix)) continue
+              if (statSync(target).isDirectory()) {
+                if (visited.has(target)) continue
+                visited.add(target)
+                walk(target, vpath)
+              } else {
+                out.push(vpath)
+              }
             } catch {
               // raced deletion or broken symlink — skip
             }
@@ -239,13 +254,17 @@ export function createDiskVfs(root: string): Vfs {
       if (normalized === '/') return this.listAllFiles()
       const startFull = real(normalized)
       let st
+      let startReal: string
       try {
-        st = statSync(startFull)
+        startReal = realpathSync(startFull)
+        if (startReal !== baseReal && !startReal.startsWith(baseRealPrefix)) return []
+        st = statSync(startReal)
       } catch {
         return []
       }
       if (!st.isDirectory()) return [normalized]
       const out: string[] = []
+      const visited = new Set<string>([startReal])
       const walk = (dir: string, curPrefix: string) => {
         let entries
         try {
@@ -257,12 +276,27 @@ export function createDiskVfs(root: string): Vfs {
           const entry = entries[i]
           const full = join(dir, entry.name)
           const vpath = `${curPrefix}/${entry.name}`
-          if (entry.isDirectory()) walk(full, vpath)
-          else if (entry.isFile()) out.push(vpath)
-          else {
+          if (entry.isDirectory()) {
             try {
-              if (statSync(full).isDirectory()) walk(full, vpath)
-              else out.push(vpath)
+              const dirReal = realpathSync(full)
+              if (visited.has(dirReal)) continue
+              visited.add(dirReal)
+            } catch {
+              continue
+            }
+            walk(full, vpath)
+          } else if (entry.isFile()) out.push(vpath)
+          else if (entry.isSymbolicLink()) {
+            try {
+              const target = realpathSync(full)
+              if (target !== baseReal && !target.startsWith(baseRealPrefix)) continue
+              if (statSync(target).isDirectory()) {
+                if (visited.has(target)) continue
+                visited.add(target)
+                walk(target, vpath)
+              } else {
+                out.push(vpath)
+              }
             } catch {
               // skip
             }

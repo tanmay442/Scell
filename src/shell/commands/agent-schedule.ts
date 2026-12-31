@@ -55,6 +55,7 @@ function parseCronField(field: string, min: number, max: number): Set<number> | 
   for (const part of field.split(',')) {
     const stepParts = part.split('/')
     if (stepParts.length > 2) return null
+    if (stepParts.length === 2 && !/^\d+$/.test(stepParts[1])) return null
     const step = stepParts.length === 2 ? Number.parseInt(stepParts[1], 10) : 1
     if (!Number.isInteger(step) || step <= 0) return null
     const range = stepParts[0]
@@ -62,11 +63,14 @@ function parseCronField(field: string, min: number, max: number): Set<number> | 
     let end = max
     if (range !== '*') {
       if (range.includes('-')) {
-        const [a, b] = range.split('-').map((x) => Number.parseInt(x, 10))
+        const bounds = range.split('-')
+        if (bounds.length !== 2 || !/^\d+$/.test(bounds[0]) || !/^\d+$/.test(bounds[1])) return null
+        const [a, b] = bounds.map((x) => Number.parseInt(x, 10))
         if (!Number.isInteger(a) || !Number.isInteger(b) || a < min || b > max || a > b) return null
         start = a
         end = b
       } else {
+        if (!/^\d+$/.test(range)) return null
         const n = Number.parseInt(range, 10)
         if (!Number.isInteger(n) || n < min || n > max) return null
         start = n

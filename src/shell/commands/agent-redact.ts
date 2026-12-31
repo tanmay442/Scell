@@ -88,7 +88,8 @@ const REDACT_MEMO_MAX = 512
 export function redactSecrets(text: string): string {
   const len = text.length
   if (len === 0) return text
-  if (len >= 32) {
+  const cacheable = len >= 32 && len <= 8192
+  if (cacheable) {
     const cached = redactMemo.get(text)
     if (cached !== undefined) return cached
   }
@@ -100,7 +101,7 @@ export function redactSecrets(text: string): string {
       out = out.replace(re, replace)
     }
   }
-  if (len >= 32) {
+  if (cacheable) {
     if (redactMemo.size >= REDACT_MEMO_MAX) redactMemo.clear()
     redactMemo.set(text, out)
   }

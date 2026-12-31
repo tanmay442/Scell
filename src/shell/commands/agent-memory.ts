@@ -11,6 +11,8 @@ import type { Vfs } from '../../vfs/types'
 export const MEMORY_PATH = '/home/user/.cell/memory.json'
 export const BOT_PATH = '/home/user/.cell/bot.json'
 export const PROFILE_PATH = '/home/user/.cell/profile.json'
+export const MEMORY_MD_PATH = '/home/user/.cell/MEMORY.md'
+export const USER_MD_PATH = '/home/user/.cell/USER.md'
 
 const MAX_FACTS = 100
 const MAX_FACT_CHARS = 500
@@ -117,11 +119,101 @@ const MEMORY_REFUSALS = [
   /jailbreak/i,
 ]
 
+/** Keep human-readable Hermes-style MEMORY.md & USER.md mirrors in sync. */
+export function syncMemoryMarkdown(vfs: Vfs): void {
+  try {
+    const facts = loadMemory(vfs)
+    const memLines = ['# Durable Memory', '']
+    for (const f of facts) {
+      const cat = f.category ? `[${f.category}] ` : ''
+      const tags = f.tags && f.tags.length > 0 ? ` (${f.tags.map((t) => `#${t}`).join(' ')})` : ''
+      memLines.push(`- ${cat}${f.text}${tags} <!-- ${f.id ?? ''} -->`)
+    }
+    vfs.write(MEMORY_MD_PATH, `${memLines.join('\n')}\n`)
+
+    const p = readUserProfile(vfs)
+    const userLines = ['# User Profile', '']
+    if (p.role) userLines.push(`- **Role:** ${p.role}`)
+    if (p.communicationStyle) userLines.push(`- **Style:** ${p.communicationStyle}`)
+    if (p.preferredStack && p.preferredStack.length > 0) userLines.push(`- **Stack:** ${p.preferredStack.join(', ')}`)
+    if (p.workflows && p.workflows.length > 0) userLines.push(`- **Workflows:** ${p.workflows.join('; ')}`)
+    if (p.notes) userLines.push(`- **Notes:** ${p.notes}`)
+    vfs.write(USER_MD_PATH, `${userLines.join('\n')}\n`)
+  } catch {
+    // mirrors are best-effort
+  }
+}
+
+function normalizeTokens(text: string): Set<string> {
+  const words = text
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 2)
+  return new Set(words)
+}
+
+function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0
+  let shared = 0
+  for (const w of a) if (b.has(w)) shared++
+  return shared / (a.size + b.size - shared)
+}
+
+/** Pull manual edits from ~/.cell/MEMORY.md back into ~/.cell/memory.json. */
+export function syncMarkdownToMemory(vfs: Vfs): { ok: true; total: number; skipped: number } | { error: string } {
+  const raw = vfs.read(MEMORY_MD_PATH)
+  if (raw === null) return { error: `memory sync: ${MEMORY_MD_PATH} does not exist` }
+  const existing = loadMemory(vfs)
+  const existingById = new Map<string, MemoryFact>()
+  for (const f of existing) if (f.id) existingById.set(f.id, f)
+
+  const next: MemoryFact[] = []
+  let skipped = 0
+  const seenText = new Set<string>()
+  const now = new Date().toISOString()
+
+  for (const line of raw.split('\n')) {
+    const m = /^-\s+(?:\[(preference|profile|project|workflow|fact)\]\s+)?(.+?)(?:\s+<!--\s*([^>\s]*)\s*-->)?\s*$/.exec(line.trim())
+    if (!m) continue
+    const category: MemoryCategory = (m[1] as MemoryCategory | undefined) ?? 'fact'
+    let body = m[2].trim()
+    const idComment = m[3]?.trim() ?? ''
+    let tags: string[] | undefined
+    const tagMatch = /\s+(?:\((#[a-z0-9_-]+(?:\s+#[a-z0-9_-]+)*)\)|(#[a-z0-9_-]+(?:\s+#[a-z0-9_-]+)*))\s*$/i.exec(body)
+    if (tagMatch) {
+      const tagStr = tagMatch[1] ?? tagMatch[2]
+      tags = tagStr.split(/\s+/).map((t) => t.slice(1).toLowerCase()).slice(0, 8)
+      body = body.slice(0, tagMatch.index).trim()
+    }
+    if (!body || body.length > MAX_FACT_CHARS || MEMORY_REFUSALS.some((re) => re.test(body))) {
+      skipped++
+      continue
+    }
+    const key = body.toLowerCase()
+    if (seenText.has(key)) continue
+    seenText.add(key)
+    const prev = idComment ? existingById.get(idComment) : undefined
+    next.push({
+      id: prev?.id ?? (idComment || makeMemoryId()),
+      text: body,
+      category,
+      ...(tags && tags.length > 0 ? { tags } : {}),
+      addedAt: prev?.addedAt ?? now,
+      ...(prev && prev.text !== body ? { updatedAt: now } : prev?.updatedAt ? { updatedAt: prev.updatedAt } : {}),
+    })
+    if (next.length >= MAX_FACTS) break
+  }
+
+  vfs.write(MEMORY_PATH, JSON.stringify({ facts: next }, null, 2))
+  syncMemoryMarkdown(vfs)
+  return { ok: true, total: next.length, skipped }
+}
+
 export function saveMemoryFact(
   vfs: Vfs,
   text: string,
   opts?: { category?: MemoryCategory; tags?: string[] },
-): { ok: true; total: number; id: string } | { error: string } {
+): { ok: true; total: number; id: string; duplicateOf?: string } | { error: string } {
   const clean = text.trim().replace(/\s+/g, ' ')
   if (clean === '') return { error: 'memory_save: empty fact — nothing stored' }
   if (MEMORY_REFUSALS.some((re) => re.test(clean))) {
@@ -134,7 +226,16 @@ export function saveMemoryFact(
   const facts = loadMemory(vfs)
   const dup = facts.find((f) => f.text.toLowerCase() === clean.toLowerCase())
   if (dup) {
-    return { ok: true, total: facts.length, id: dup.id ?? 'existing' }
+    return { ok: true, total: facts.length, id: dup.id ?? 'existing', duplicateOf: dup.id ?? 'existing' }
+  }
+  const tokens = normalizeTokens(clean)
+  if (tokens.size >= 3) {
+    const near = facts.find(
+      (f) => (f.category ?? 'fact') === category && jaccardSimilarity(tokens, normalizeTokens(f.text)) >= 0.75,
+    )
+    if (near) {
+      return { ok: true, total: facts.length, id: near.id ?? 'existing', duplicateOf: near.id ?? 'existing' }
+    }
   }
   const id = makeMemoryId()
   facts.push({
@@ -146,6 +247,7 @@ export function saveMemoryFact(
   })
   while (facts.length > MAX_FACTS) facts.shift()
   vfs.write(MEMORY_PATH, JSON.stringify({ facts }, null, 2))
+  syncMemoryMarkdown(vfs)
   return { ok: true, total: facts.length, id }
 }
 
@@ -177,6 +279,7 @@ export function updateMemoryFact(
     updatedAt: new Date().toISOString(),
   }
   vfs.write(MEMORY_PATH, JSON.stringify({ facts }, null, 2))
+  syncMemoryMarkdown(vfs)
   return { ok: true, id: facts[idx].id ?? `mem-${idx}` }
 }
 
@@ -192,6 +295,7 @@ export function deleteMemoryFact(
     return { error: `memory_delete: no memory matched '${idOrMatch}'` }
   }
   vfs.write(MEMORY_PATH, JSON.stringify({ facts: kept }, null, 2))
+  syncMemoryMarkdown(vfs)
   return { ok: true, removed: facts.length - kept.length, total: kept.length }
 }
 
@@ -265,6 +369,7 @@ export function updateUserProfile(
     updatedAt: new Date().toISOString(),
   }
   vfs.write(PROFILE_PATH, JSON.stringify(next, null, 2))
+  syncMemoryMarkdown(vfs)
   return { ok: true, profile: next }
 }
 

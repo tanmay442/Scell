@@ -5,7 +5,14 @@ import type { Vfs, VfsFileMap } from '../vfs/types'
 import { vfsPath } from '../vfs/types'
 import { createShell, type Shell } from '../shell/shell'
 import { runAgent } from '../shell/commands/agent'
-import { loadSchedules, dueSchedules, markScheduleRan } from '../shell/commands/agent-schedule'
+import { loadSchedules, dueSchedules, markScheduleRan, readPlan } from '../shell/commands/agent-schedule'
+import { listSessions, loadSession } from '../shell/commands/agent-sessions'
+import { readSessionTranscript } from '../shell/commands/agent-history'
+import { registryEntries } from '../shell/commands/agent-tools'
+import { TOOLSET_PRESETS, TOOLSET_MEMBERS } from '../shell/commands/agent-toolsets'
+import { loadSkills } from '../shell/commands/agent-skills'
+import { listMemoryFacts, readUserProfile } from '../shell/commands/agent-memory'
+import { redactSecrets } from '../shell/commands/agent-redact'
 import type { TokenUsage } from '../shell/commands/agent-providers'
 import { runApiFunction } from '../preview/run-api'
 
@@ -184,6 +191,69 @@ export function createIsolateServer(opts: IsolateServerOptions = {}): IsolateSer
       if (method === 'GET' && pathname === '/schedules') {
         return jsonResponse({ schedules: loadSchedules(vfs) })
       }
+
+      // ---- Read-only inspection endpoints (sessions, tools, skills, memory) ----
+      if (method === 'GET' && pathname === '/sessions') {
+        const files = listSessions(vfs).slice(0, 50)
+        const sessions = files.map((file) => {
+          const id = file.replace(/\.json$/, '')
+          const loaded = loadSession(vfs, id)
+          if ('error' in loaded) return { id, title: null, provider: null, model: null, startedAt: null, steps: 0 }
+          const s = loaded.session
+          return {
+            id: s.id,
+            title: s.title ? redactSecrets(s.title) : null,
+            prompt: redactSecrets(s.prompt.slice(0, 160)),
+            provider: s.provider,
+            model: s.model,
+            startedAt: s.startedAt,
+            steps: s.steps,
+            ...(s.usage ? { usage: s.usage } : {}),
+          }
+        })
+        return jsonResponse({ sessions })
+      }
+      if (method === 'GET' && pathname.startsWith('/sessions/')) {
+        let id: string
+        try {
+          id = decodeURIComponent(pathname.slice('/sessions/'.length))
+        } catch {
+          return jsonResponse({ error: 'bad session id' }, 400)
+        }
+        if (!id || id.includes('/') || id.includes('..')) {
+          return jsonResponse({ error: 'bad session id' }, 400)
+        }
+        const loaded = loadSession(vfs, id)
+        if ('error' in loaded) return jsonResponse({ error: loaded.error }, 404)
+        const transcriptRes = readSessionTranscript(vfs, id, 40)
+        const transcript = 'ok' in transcriptRes ? transcriptRes.content : ''
+        const plan = readPlan(vfs, id)
+        return jsonResponse({
+          id: loaded.session.id,
+          transcript,
+          usage: loaded.session.usage ?? null,
+          plan,
+        })
+      }
+      if (method === 'GET' && pathname === '/tools') {
+        const { entries } = registryEntries(vfs)
+        return jsonResponse({
+          tools: entries.map((e) => ({ name: e.name, description: e.description, approval: e.approval, custom: e.custom })),
+          presets: TOOLSET_PRESETS,
+          groups: TOOLSET_MEMBERS,
+        })
+      }
+      if (method === 'GET' && pathname === '/skills') {
+        const { skills } = loadSkills(vfs, '/home/user')
+        return jsonResponse({
+          skills: skills.map((s) => ({ name: s.name, description: s.description, source: s.source })),
+        })
+      }
+      if (method === 'GET' && pathname === '/memory') {
+        const facts = listMemoryFacts(vfs).map((f) => ({ ...f, text: redactSecrets(f.text) }))
+        const profile = readUserProfile(vfs)
+        return jsonResponse({ facts, profile })
+      }
       if (method === 'POST' && pathname === '/schedules/tick') {
         const body = (await request.json().catch(() => ({}))) as { nowMs?: number; execute?: boolean }
         const nowMs = typeof body.nowMs === 'number' ? body.nowMs : Date.now()
@@ -238,8 +308,13 @@ export function createIsolateServer(opts: IsolateServerOptions = {}): IsolateSer
 
       // ---- Shell execution ----
       if (method === 'POST' && pathname === '/shell/exec') {
-        const body = (await request.json()) as { command?: string; cwd?: string; timeoutMs?: number }
-        if (!body.command || typeof body.command !== 'string') {
+        let body: { command?: string; cwd?: string; timeoutMs?: number }
+        try {
+          body = (await request.json()) as { command?: string; cwd?: string; timeoutMs?: number }
+        } catch {
+          return jsonResponse({ error: 'invalid JSON body' }, 400)
+        }
+        if (!body || typeof body.command !== 'string' || !body.command) {
           return jsonResponse({ error: 'missing command' }, 400)
         }
         const res = await shell.exec(body.command, body.cwd ?? '/home/user', undefined, {
@@ -250,18 +325,31 @@ export function createIsolateServer(opts: IsolateServerOptions = {}): IsolateSer
 
       // ---- Agent execution (JSON or SSE stream) ----
       if (method === 'POST' && pathname === '/agent/run') {
-        const body = (await request.json()) as {
+        let body: {
           prompt?: string
           threadId?: string
           resumeId?: string
           maxSteps?: number
           stream?: boolean
           autoCheckpoint?: boolean
+          toolsets?: string[]
+          contextWindow?: number
         }
-        const prompt = String(body.prompt ?? '').trim()
+        try {
+          body = (await request.json()) as typeof body
+        } catch {
+          return jsonResponse({ error: 'invalid JSON body' }, 400)
+        }
+        const prompt = String(body?.prompt ?? '').trim()
         if (!prompt) return jsonResponse({ error: 'missing prompt' }, 400)
 
-        const threadId = body.threadId?.replace(/[^a-zA-Z0-9_-]/g, '')
+        let threadId: string | undefined
+        if (body.threadId !== undefined && body.threadId !== '') {
+          if (typeof body.threadId !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(body.threadId)) {
+            return jsonResponse({ error: 'invalid threadId' }, 400)
+          }
+          threadId = body.threadId
+        }
         const workDir = threadId ? `/home/user/threads/${threadId}` : '/home/user'
         if (threadId && !vfs.isDir(workDir)) vfs.mkdir(workDir)
         const targetVfs = threadId ? scopeVfs(vfs, workDir, { '/home/user/.cell': '/home/user/.cell' }) : vfs
@@ -287,11 +375,22 @@ export function createIsolateServer(opts: IsolateServerOptions = {}): IsolateSer
 
         if (body.stream === true) {
           const enc = new TextEncoder()
+          const abort = new AbortController()
+          const onReqAbort = () => abort.abort(request.signal.reason ?? new Error('client disconnected'))
+          if (request.signal.aborted) onReqAbort()
+          else request.signal.addEventListener('abort', onReqAbort, { once: true })
           let sessionIdOut = ''
+          let closed = false
           const stream = new ReadableStream<Uint8Array>({
             async start(controller) {
               const sendEvent = (event: string, data: unknown) => {
-                controller.enqueue(enc.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`))
+                if (closed) return
+                try {
+                  controller.enqueue(enc.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`))
+                } catch {
+                  closed = true
+                  abort.abort(new Error('stream closed'))
+                }
               }
               try {
                 const res = await runAgent(targetVfs, args, {
@@ -300,7 +399,13 @@ export function createIsolateServer(opts: IsolateServerOptions = {}): IsolateSer
                   checkpoints: targetCheckpoints,
                   egressPolicy: opts.egressPolicy,
                   threadId,
-                  onSession: (id) => { sessionIdOut = id; sendEvent('session', { sessionId: id }) },
+                  signal: abort.signal,
+                  ...(Array.isArray(body.toolsets) ? { toolsets: body.toolsets.filter((t): t is string => typeof t === 'string') } : {}),
+                  ...(typeof body.contextWindow === 'number' && Number.isFinite(body.contextWindow) && body.contextWindow > 0 ? { contextWindow: body.contextWindow } : {}),
+                  onSession: (id) => {
+                    if (!sessionIdOut) sessionIdOut = id
+                    sendEvent('session', { sessionId: id })
+                  },
                   onProgress: (line) => sendEvent('delta', { text: line }),
                   onToolResult: (call, result) => sendEvent('tool_result', { name: call.name, id: call.id, isError: result.isError ?? false }),
                   onUsage,
@@ -315,8 +420,21 @@ export function createIsolateServer(opts: IsolateServerOptions = {}): IsolateSer
               } catch (err) {
                 sendEvent('error', { error: err instanceof Error ? err.message : String(err) })
               } finally {
-                controller.close()
+                request.signal.removeEventListener('abort', onReqAbort)
+                if (!closed) {
+                  closed = true
+                  try {
+                    controller.close()
+                  } catch {
+                    // already closed
+                  }
+                }
               }
+            },
+            cancel() {
+              closed = true
+              request.signal.removeEventListener('abort', onReqAbort)
+              abort.abort(new Error('stream cancelled'))
             },
           })
           return new Response(stream, {
@@ -332,7 +450,9 @@ export function createIsolateServer(opts: IsolateServerOptions = {}): IsolateSer
           checkpoints: targetCheckpoints,
           egressPolicy: opts.egressPolicy,
           threadId,
-          onSession: (id) => { sessionIdOut = id },
+          ...(Array.isArray(body.toolsets) ? { toolsets: body.toolsets.filter((t): t is string => typeof t === 'string') } : {}),
+          ...(typeof body.contextWindow === 'number' && Number.isFinite(body.contextWindow) && body.contextWindow > 0 ? { contextWindow: body.contextWindow } : {}),
+          onSession: (id) => { if (!sessionIdOut) sessionIdOut = id },
           onUsage,
         })
         return jsonResponse({

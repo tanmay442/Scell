@@ -48,4 +48,16 @@ describe('mergeToolResults + groupItems', () => {
     const items = groupItems([entry('result', 'orphan')])
     expect(items[0].kind).toBe('single')
   })
+
+  it('folds parallel tool batch results onto their matching preceding tools in order', () => {
+    const merged = mergeToolResults([
+      entry('tool', 'read /a', 'read'),
+      entry('tool', 'grep foo', 'grep'),
+      entry('result', 'contents of a', 'read'),
+      entry('result', 'match line', 'grep'),
+    ])
+    expect(merged).toHaveLength(2)
+    expect(merged[0].resultText).toBe('contents of a')
+    expect(merged[1].resultText).toBe('match line')
+  })
 })

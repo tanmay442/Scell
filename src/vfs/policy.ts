@@ -1,4 +1,5 @@
 import type { Vfs, VfsEvent, VfsFileMap, VfsStat } from './types'
+import { vfsPath } from './types'
 
 /**
  * Pure-V8 isolate capability policy:
@@ -82,7 +83,18 @@ function isPrivateHostname(rawHost: string): boolean {
   if (host.includes(':')) {
     const norm = host.toLowerCase()
     if (norm === '::1' || norm === '::' || norm === '0:0:0:0:0:0:0:1' || norm === '0:0:0:0:0:0:0:0') return true
-    if (norm.startsWith('fc') || norm.startsWith('fd') || norm.startsWith('fe80') || norm.startsWith('fe9') || norm.startsWith('fea') || norm.startsWith('feb')) {
+    if (
+      norm.startsWith('fc') ||
+      norm.startsWith('fd') ||
+      norm.startsWith('fe8') ||
+      norm.startsWith('fe9') ||
+      norm.startsWith('fea') ||
+      norm.startsWith('feb') ||
+      norm.startsWith('ff') ||
+      norm.startsWith('64:ff9b:') ||
+      norm.startsWith('100::') ||
+      norm.startsWith('::ffff:0:')
+    ) {
       return true
     }
     // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1)
@@ -174,7 +186,8 @@ export function createQuotaVfs(inner: Vfs, quota: VfsQuota): Vfs {
   syncUsage()
 
   const checkWrite = (path: string, incomingBytes: number) => {
-    const prev = sizes.get(path)
+    const norm = vfsPath.normalize(path)
+    const prev = sizes.get(norm)
     const nextFiles = prev === undefined ? sizes.size + 1 : sizes.size
     const nextBytes = totalBytes - (prev ?? 0) + incomingBytes
     if (nextFiles > maxFiles) {
@@ -183,7 +196,7 @@ export function createQuotaVfs(inner: Vfs, quota: VfsQuota): Vfs {
     if (nextBytes > maxBytes) {
       throw new VfsQuotaError(`VFS byte quota exceeded (${nextBytes} > ${maxBytes} bytes)`)
     }
-    sizes.set(path, incomingBytes)
+    sizes.set(norm, incomingBytes)
     totalBytes = nextBytes
   }
 
@@ -191,34 +204,37 @@ export function createQuotaVfs(inner: Vfs, quota: VfsQuota): Vfs {
     read: (p) => inner.read(p),
     readBytes: (p) => inner.readBytes(p),
     write(path, content) {
+      const norm = vfsPath.normalize(path)
       // UTF-8 byte upper bound / exact string length check
       const incoming = typeof content === 'string' ? content.length : 0
-      checkWrite(path, incoming)
+      checkWrite(norm, incoming)
       try {
-        inner.write(path, content)
+        inner.write(norm, content)
       } catch (err) {
         syncUsage()
         throw err
       }
     },
     writeBytes(path, content) {
-      checkWrite(path, content.byteLength)
+      const norm = vfsPath.normalize(path)
+      checkWrite(norm, content.byteLength)
       try {
-        inner.writeBytes(path, content)
+        inner.writeBytes(norm, content)
       } catch (err) {
         syncUsage()
         throw err
       }
     },
     delete(path) {
-      inner.delete(path)
+      const norm = vfsPath.normalize(path)
+      inner.delete(norm)
       // Could be a single file or a directory subtree
-      const single = sizes.get(path)
+      const single = sizes.get(norm)
       if (single !== undefined) {
-        sizes.delete(path)
+        sizes.delete(norm)
         totalBytes -= single
       } else {
-        const prefix = path.endsWith('/') ? path : `${path}/`
+        const prefix = norm.endsWith('/') ? norm : `${norm}/`
         for (const [k, s] of sizes) {
           if (k.startsWith(prefix)) {
             sizes.delete(k)
@@ -243,6 +259,8 @@ export function createQuotaVfs(inner: Vfs, quota: VfsQuota): Vfs {
     forEachFile: inner.forEachFile ? (cb, opts) => inner.forEachFile!(cb, opts) : undefined,
     listEmptyDirs: inner.listEmptyDirs ? (p) => inner.listEmptyDirs!(p) : undefined,
     revision: inner.revision ? () => inner.revision!() : undefined,
+    memoryStats: inner.memoryStats ? () => inner.memoryStats!() : undefined,
+    compactMemory: inner.compactMemory ? () => inner.compactMemory!() : undefined,
     snapshot: (): VfsFileMap => inner.snapshot(),
     restore(files: VfsFileMap) {
       let incomingFiles = 0

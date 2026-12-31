@@ -201,6 +201,7 @@ describe('Hermes-inspired procedural skills, tools, memory, BM25 history, planne
     if (!('error' in next)) {
       expect(new Date(next.nextMs).toISOString()).toBe('2026-12-29T09:00:00.000Z')
     }
+    expect('error' in nextCronRun('5abc * * * *', baseMs)).toBe(true)
 
     const added = await runTool(deps, {
       id: 'cr1',
@@ -321,6 +322,112 @@ describe('Agentic loop overhaul: stealth system prompt, prompt caching, read-too
 
       // 5. Doom-loop guard nudged after 3rd identical failing edit
       expect(toolOutputs.get('t7')).toContain('[loop-guard:')
+    } finally {
+      globalThis.fetch = origFetch
+    }
+  })
+
+  it('invalidates readToolCache after same-size edit and compaction, and forwards egressPolicy to delegate', async () => {
+    const vfs = createVfs()
+    vfs.write('/home/user/.cell/agent.json', JSON.stringify({ provider: 'anthropic', apiKey: 'sk-ant-test', model: 'claude-sonnet-4-5', permission: 'full' }))
+    const initial = 'AAAA'.repeat(1200) // > 4000 chars
+    const updated = 'BBBB'.repeat(1200) // same length
+    vfs.write('/home/user/doc.txt', initial)
+    const shell = createShell(vfs)
+
+    let turn = 0
+    const origFetch = globalThis.fetch
+    let compactRequested = false
+    globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { system?: Array<{ text: string }> }
+      if (body.system?.[0]?.text.includes('summarize agent sessions')) {
+        return new Response(JSON.stringify({ content: [{ type: 'text', text: 'compacted summary' }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      turn++
+      if (turn === 1) {
+        return new Response(JSON.stringify({
+          stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'r1', name: 'read', input: { path: 'doc.txt' } }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (turn === 2) {
+        return new Response(JSON.stringify({
+          stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'e1', name: 'edit', input: { path: '/home/user/doc.txt', oldText: initial, newText: updated } }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (turn === 3) {
+        compactRequested = true
+        return new Response(JSON.stringify({
+          stop_reason: 'tool_use',
+          content: [
+            { type: 'tool_use', id: 'r2', name: 'read', input: { path: 'doc.txt' } },
+            { type: 'tool_use', id: 'd1', name: 'delegate', input: { task: 'fetch blocked host' } },
+          ],
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (turn === 4) {
+        // Delegate child step 1
+        return new Response(JSON.stringify({
+          stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'cw1', name: 'web_fetch', input: { url: 'https://blocked.example.com/' } }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (turn === 5) {
+        // Delegate child step 2: checks the blocked result from child step 1
+        const parsedBody = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ content?: Array<{ content?: string }> }> }
+        const childBlocked = JSON.stringify(parsedBody.messages ?? '').includes('denied by egress policy')
+        return new Response(JSON.stringify({
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: childBlocked ? 'delegate blocked as expected' : 'delegate was NOT blocked' }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (turn === 6) {
+        // Parent step 4: compaction ran before this call, so r3 must re-read full BBBB content
+        return new Response(JSON.stringify({
+          stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'r3', name: 'read', input: { path: '/home/user/doc.txt' } }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({
+        stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'done' }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as typeof fetch
+
+    const outputs = new Map<string, string>()
+    let compactOnce = false
+    const seenUrls: string[] = []
+    const origFetchWrapped = globalThis.fetch
+    globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+      seenUrls.push(String(url))
+      return origFetchWrapped(url, init)
+    }) as typeof fetch
+    try {
+      const res = await runAgent(vfs, ['test cache and delegate'], {
+        cwd: '/home/user',
+        shell,
+        maxSteps: 5,
+        egressPolicy: { denyDomains: ['blocked.example.com'] },
+        shouldCompact: () => {
+          if (compactRequested && !compactOnce) {
+            compactOnce = true
+            return true
+          }
+          return false
+        },
+        onToolResult: (call, result) => outputs.set(call.id, result.content),
+      })
+      expect(res.exitCode).toBe(0)
+      expect(outputs.get('r2')).toContain('BBBB')
+      expect(outputs.get('r2')).not.toContain('unchanged since step')
+      expect(outputs.get('d1')).toContain('delegate blocked as expected')
+      expect(seenUrls.some((u) => u.includes('blocked.example.com'))).toBe(false)
+      expect(outputs.get('r3')).toContain('BBBB')
+      expect(outputs.get('r3')).not.toContain('unchanged since step')
     } finally {
       globalThis.fetch = origFetch
     }

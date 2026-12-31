@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createVfs } from '../src/vfs/vfs'
 import { saveSession } from '../src/shell/commands/agent-sessions'
+import { writePlan } from '../src/shell/commands/agent-schedule'
 import { listThreads, readThread } from './threads-read'
 
 function seed(vfs: ReturnType<typeof createVfs>) {
@@ -54,6 +55,29 @@ describe('threads-read', () => {
     expect(detail.transcript[0]).toBe('hi there')
     expect(detail.files.map((f) => f.name).sort()).toEqual(['notes.txt', 'uploads/a.pdf'])
     expect(detail.foldersTruncated).toBe(false)
+  })
+
+  it('includes session usage and active plan when present', () => {
+    const vfs = createVfs()
+    seed(vfs)
+    saveSession(vfs, {
+      id: 'agent-aaa',
+      startedAt: '2026-01-01T00:00:00.000Z',
+      provider: 'meta',
+      model: 'm',
+      prompt: 'hello',
+      transcript: ['hi there'],
+      turns: [{ role: 'user', text: 'hello' }],
+      steps: 2,
+      usage: { inputTokens: 50, outputTokens: 10, cacheReadTokens: 20, cacheWriteTokens: 0, toolCalls: 1, compactions: 0, elapsedMs: 500 },
+    })
+    writePlan(vfs, 'agent-aaa', 'finish task', [{ title: 'step 1', status: 'done' }])
+    const detail = readThread(vfs, 'tg-42')
+    if ('error' in detail || 'code' in detail) throw new Error('unexpected error')
+    expect(detail.usage?.inputTokens).toBe(50)
+    expect(detail.usage?.cacheReadTokens).toBe(20)
+    expect(detail.plan?.goal).toBe('finish task')
+    expect(detail.plan?.steps[0].status).toBe('done')
   })
 
   it('rejects bad ids and missing workspaces with HTTP codes', () => {

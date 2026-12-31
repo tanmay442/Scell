@@ -2,13 +2,41 @@ import type { ChatEntry } from './agent-store'
 
 export type DisplayEntry = ChatEntry & { resultText?: string }
 
-/** Fold result entries into their tool entry (adjacent, same call). */
+/** Fold result entries into their tool entry (supports both sequential
+ * [tool, result] and parallel batches [tool1, tool2, result1, result2]). */
 export function mergeToolResults(entries: readonly ChatEntry[]): DisplayEntry[] {
   const out: DisplayEntry[] = []
+  let runStart = 0
   for (const entry of entries) {
-    const prev = out[out.length - 1]
-    if (entry.kind === 'result' && prev?.kind === 'tool') {
-      out[out.length - 1] = { ...prev, resultText: entry.text }
+    if (entry.kind === 'result') {
+      let targetIdx = -1
+      if (entry.name) {
+        for (let i = runStart; i < out.length; i++) {
+          if (out[i].kind === 'tool' && out[i].resultText === undefined && out[i].name === entry.name) {
+            targetIdx = i
+            break
+          }
+        }
+      }
+      if (targetIdx === -1) {
+        for (let i = runStart; i < out.length; i++) {
+          if (out[i].kind === 'tool' && out[i].resultText === undefined) {
+            targetIdx = i
+            break
+          }
+        }
+      }
+      if (targetIdx !== -1) {
+        out[targetIdx] = { ...out[targetIdx], resultText: entry.text }
+        continue
+      }
+      out.push(entry)
+      runStart = out.length
+      continue
+    }
+    if (entry.kind !== 'tool') {
+      out.push(entry)
+      runStart = out.length
       continue
     }
     out.push(entry)

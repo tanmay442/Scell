@@ -1,6 +1,7 @@
 import type { Vfs } from '../src/vfs/types'
 import { isValidThreadId, THREADS_DIR } from './bindings'
-import { loadSession } from '../src/shell/commands/agent-sessions'
+import { loadSession, type SessionUsageStats } from '../src/shell/commands/agent-sessions'
+import { readPlan, type TaskPlan } from '../src/shell/commands/agent-schedule'
 
 /**
  * Read-only thread browser for the web UI's "On the server" section:
@@ -31,6 +32,8 @@ export interface ThreadDetail extends ThreadSummary {
   transcript: string[]
   files: ThreadFile[]
   foldersTruncated: boolean
+  usage?: SessionUsageStats
+  plan?: TaskPlan
 }
 
 const TRANSCRIPT_CAP = 300
@@ -134,13 +137,18 @@ export function readThread(vfs: Vfs, threadId: string, busyIds: string[] = []): 
   const summary = summaries.find((s) => s.threadId === threadId)
   if (!summary) return { error: 'thread workspace is gone', code: 410 }
   let transcript: string[] = []
+  let usage: SessionUsageStats | undefined
+  let plan: TaskPlan | undefined
   if (summary.sessionId !== null) {
     const loaded = loadSession(vfs, summary.sessionId)
     if (!('error' in loaded)) {
       const lines = [...loaded.session.transcript].reverse()
       transcript = lines.slice(0, TRANSCRIPT_CAP)
       if (lines.length > TRANSCRIPT_CAP) transcript.push(`… ${lines.length - TRANSCRIPT_CAP} older lines omitted`)
+      if (loaded.session.usage) usage = loaded.session.usage
     }
+    const storedPlan = readPlan(vfs, summary.sessionId)
+    if (storedPlan) plan = storedPlan
   }
   const files: ThreadFile[] = []
   let foldersTruncated = false
@@ -174,5 +182,5 @@ export function readThread(vfs: Vfs, threadId: string, busyIds: string[] = []): 
   } catch {
     foldersTruncated = true
   }
-  return { ...summary, transcript, files, foldersTruncated }
+  return { ...summary, transcript, files, foldersTruncated, ...(usage ? { usage } : {}), ...(plan ? { plan } : {}) }
 }
